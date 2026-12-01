@@ -1,6 +1,9 @@
 ---
-name: paper2sionna-reimplementation
+name: sionna-bench-paper2sionna
 description: Reimplement, debug, tune, or refactor algorithms from academic papers for Sionna-style benchmarks and paper2sionna workflows. Use when working on paper-to-code implementation plans, estimator/decoder/detector implementations, Sionna benchmark harnesses, underperforming paper methods, hyperparameter tuning, smoke tests, benchmark curve sanity checks, or simplifying overcomplicated research-code architecture.
+license: Apache-2.0
+metadata:
+   author: "The Sionna Team <sionna@nvidia.com>"
 ---
 
 # Paper2sionna Reimplementation
