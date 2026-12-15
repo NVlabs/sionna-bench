@@ -2,11 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SANAD Delay-Doppler Estimator (SDDE) - Accelerated Drop-In Implementation."""
 import math
-from contextlib import nullcontext
-AUDIT_TRACE = None
-def trace_metric(name, x):
-    if AUDIT_TRACE is not None:
-        AUDIT_TRACE.setdefault(name, []).append(float(x.detach().mean().cpu()))
 import torch
 from torch import nn
 
@@ -28,7 +23,6 @@ def karcher_spd_mean(covs, *, steps=3, alpha=0.75, eps=1e-6, log_clamp=20.0):
         M = 0.5 * (M + M.mH)
         m_evals, m_evecs = torch.linalg.eigh(M)
         m_log = (m_evecs * m_evals.clamp_min(eps).log().unsqueeze(-2)) @ m_evecs.mH
-        trace_metric("karcher_tangent_norm", m_log.mean(dim=-3).norm(dim=(-2,-1)))
         tangent = alpha * m_log.mean(dim=-3)
         t_evals, t_evecs = torch.linalg.eigh(tangent)
         step_exp = (t_evecs * t_evals.clamp(-log_clamp, log_clamp).exp().unsqueeze(-2)) @ t_evecs.mH
@@ -282,15 +276,12 @@ class DelayDopplerCore(nn.Module):
         mask = torch.stack(alive, -1)
         return tau, nu, mask
 
-    def _stage(self, name):
-        return torch.profiler.record_function("SDDE::" + name) if getattr(self, "record_stages", False) else nullcontext()
-
     def _run_pursuit(self, y, floor):
         # Opt-in, GPU only; never capture eigendecomposition, ridge solve or fallback.
         if not getattr(self, "graph_pursuit", False) or not y.is_cuda:
             return self._pursuit(y, floor)
-        if torch.is_grad_enabled() or AUDIT_TRACE is not None or getattr(self, "record_stages", False):
-            raise RuntimeError("Pursuit graph requires inference-only, tracing disabled")
+        if torch.is_grad_enabled():
+            raise RuntimeError("Pursuit graph requires disabled gradients")
         # One graph per fixed estimator/input shape. Reinstantiate for new shape/device.
         key = (y.shape, y.stride(), y.dtype, y.device, floor.shape, floor.stride(), floor.dtype)
         if getattr(self, "_graph_key", None) is not None and self._graph_key != key:
@@ -328,371 +319,8 @@ class DelayDopplerCore(nn.Module):
         floor = nv.mean(-1) / (2 * M)
         eps = torch.finfo(v.dtype).eps
         tiny = torch.finfo(v.dtype).tiny
-        with self._stage("pursuit"):
-            tau, nu, mask = self._run_pursuit(y, floor)
+        tau, nu, mask = self._run_pursuit(y, floor)
 
-        with self._stage("ridge_refinement"):
-            D = self._atoms(tau, nu, mask)
-
-            def fit(d):
-                L, info = torch.linalg.cholesky_ex(d.mH @ d + self.ridge_eye, check_errors=False)
-                inv = torch.cholesky_solve(d.mH, L)
-                inv = torch.where((info == 0)[..., None, None] & torch.isfinite(inv), inv, 0.)
-                c = inv @ y
-                return inv, c, y - d @ c
-
-            inv, coef, res = fit(D)
-            res_energy = res.abs().square().sum((-2, -1))
-            trace_metric("gn_initial", res_energy)
-            if getattr(self, "record_refinement_energy", False):
-                self.refinement_energy = [res_energy.detach().clone()]
-
-            nv_sum = nv.sum(-1, keepdim=True)
-            for _ in range(self.refine_steps):
-                deriv = torch.cat((self.pf * D, self.pt * D), -1)
-                jac = deriv - D @ (inv @ deriv)
-                gc = coef.conj() @ coef.transpose(-1, -2)
-                gram_c = gc.tile(2, 2)
-                H = ((jac.mH @ jac) * gram_c).real
-                j_res = jac.mH @ res
-                rhs = torch.cat((
-                    (coef.conj() * j_res[..., :self.paths, :]).sum(-1).real,
-                    (coef.conj() * j_res[..., self.paths:, :]).sum(-1).real,
-                ), -1)
-                c_diag = inv.abs().square().sum(-1)
-                path_noise = (c_diag * nv_sum).clamp_min(tiny)
-                path_snr = coef.abs().square().sum(-1) / path_noise
-                visc = (0.25 / (1.0 + path_snr)).tile(2)
-                if getattr(self, "audit_fixed_damping", None) is not None:
-                    visc = torch.full_like(visc, float(self.audit_fixed_damping))
-                scale = H.diagonal(dim1=-2, dim2=-1).clamp_min(eps).sqrt()
-                Hs = H / scale[..., None] / scale[..., None, :]
-                damping = self.gn_damping + torch.diag_embed(visc)
-                step_gn, info = torch.linalg.solve_ex(Hs + damping, (rhs / scale).unsqueeze(-1), check_errors=False)
-                step_gn = step_gn.squeeze(-1) / scale
-                step_gn = torch.where((info == 0)[..., None] & torch.isfinite(step_gn), step_gn, 0.)
-                a, b = step_gn.split(self.paths, -1)
-                da = a.clamp(-.35, .35) * mask
-                db = b.clamp(-.04, .04) * mask
-
-                tau2 = (tau + da).clamp(self.lo, self.hi)
-                nu2 = (nu + db).clamp(-self.nu_limit, self.nu_limit)
-                D2 = self._atoms(tau2, nu2, mask)
-                iv, c, r = fit(D2)
-                r_energy = r.abs().square().sum((-2, -1))
-                accept = r_energy < res_energy
-
-                # CUDA: avoid a host synchronization; accepted streams retain full steps.
-                if (y.is_cuda and not getattr(self, "conditional_half_step", False)) or getattr(self, "always_half_step", False) or not accept.all():
-                    tau_h = (tau + 0.5 * da).clamp(self.lo, self.hi)
-                    nu_h = (nu + 0.5 * db).clamp(-self.nu_limit, self.nu_limit)
-                    D_h = self._atoms(tau_h, nu_h, mask)
-                    iv_h, c_h, r_h = fit(D_h)
-                    r_energy_h = r_h.abs().square().sum((-2, -1))
-                    accept_h = (~accept) & (r_energy_h < res_energy)
-                    accept = accept | accept_h
-                    tau2 = torch.where(accept_h[..., None], tau_h, tau2)
-                    nu2 = torch.where(accept_h[..., None], nu_h, nu2)
-                    D2 = torch.where(accept_h[..., None, None], D_h, D2)
-                    iv = torch.where(accept_h[..., None, None], iv_h, iv)
-                    c = torch.where(accept_h[..., None, None], c_h, c)
-                    r = torch.where(accept_h[..., None, None], r_h, r)
-                    r_energy = torch.where(accept_h, r_energy_h, r_energy)
-
-                res_energy = torch.where(accept, r_energy, res_energy)
-                trace_metric("gn_residual", res_energy)
-                if getattr(self, "record_refinement_energy", False):
-                    self.refinement_energy.append(res_energy.detach().clone())
-                tau = torch.where(accept[..., None], tau2, tau)
-                nu = torch.where(accept[..., None], nu2, nu)
-                D = torch.where(accept[..., None, None], D2, D)
-                inv = torch.where(accept[..., None, None], iv, inv)
-                coef = torch.where(accept[..., None, None], c, coef)
-                res = torch.where(accept[..., None, None], r, res)
-
-        if AUDIT_TRACE is not None:
-            trace_metric("active_path_count", mask.sum(-1).float())
-            trace_metric("doppler_boundary_fraction", ((nu.abs() >= self.nu_limit - 1e-5) & mask).sum(-1) / mask.sum(-1).clamp_min(1))
-        if getattr(self, "record_paths", False):
-            self.last_paths = (tau.detach().clone(), nu.detach().clone(), mask.detach().clone())
-        with self._stage("spatial_synthesis"):
-            C = inv @ inv.mH
-            coef_noise = C.diagonal(dim1=-2, dim2=-1).real[..., None] * nv[..., None, :]
-            if getattr(self, "audit_disable_upa", False):
-                cs, ret = coef, coef.real.new_ones(*coef.shape[:-1])
-            else:
-                cs, ret = self._spatial(coef, coef_noise)
-
-            F = torch.exp((-2j * math.pi / self.n) * self.target[None, None, :, :, None] * tau[..., None, :])
-            T = torch.exp(2j * math.pi * self.time[:, None] * nu[..., None, :])
-            full = T[..., :, None, :] * F[..., None, :, :]
-            if torch.is_grad_enabled():
-                full = full * mask[..., None, None, :]
-            else:
-                full.mul_(mask[..., None, None, :])
-
-        with self._stage("residual_synthesis"):
-            r = res.reshape(B, R, G, 2, M, A)
-            d = D.reshape(B, R, G, 2, M, self.paths)
-            iv = inv.reshape(B, R, G, self.paths, 2, M).transpose(-3, -2)
-            # Keep separate GEMMs to preserve accumulation order.
-            tap = self.J @ r
-            U = self.J @ d
-            cross = iv @ self.J.mH
-            residual_tap_norm = (1 / M + (U @ C.unsqueeze(-3) * U.conj()).sum(-1).real - 2 * (U * cross.transpose(-1, -2)).sum(-1).real).clamp_min(0)
-            tapvar = residual_tap_norm[..., None] * nv[..., None, None, :]
-            power = tap.abs().square().mean(-1)
-            nf = tapvar.mean(-1)
-            if self.pool_residual_power:
-                power = power.mean(dim=-2, keepdim=True)
-                nf_for_gain = nf.mean(dim=-2, keepdim=True)
-            else:
-                nf_for_gain = nf
-            gain = (1 - self.residual * nf_for_gain / power.clamp_min(tiny)).clamp(0, 1)
-            gain = torch.where(nf == 0, 1., gain)
-            Fb = self.Fb[None, None, :, None, :, :]
-            residual = Fb @ (tap * gain[..., None])
-            if self.riemannian_filter is not None and self.a > 1 and self.spatial > 0:
-                nv_mean = nv.mean(-1, keepdim=True)
-                W_s, ret_res = self.riemannian_filter.estimate_filter(y, nv_mean, nv_mean / M)
-                # Contiguous batched GEMM (replaces slow 7D broadcast einsum)
-                residual = residual @ W_s.transpose(-1, -2).unsqueeze(-3)
-            else:
-                ret_res = y.real.new_ones(B, R, G)
-            diff = (residual[..., 1, :, :] - residual[..., 0, :, :]) * .5
-            dp = diff.abs().square().mean((-2, -1))
-            gain_sq = gain.square()
-            dn = (gain_sq * nf).sum(-1).mean(-1) * .5 * ret_res
-            tg = (1 - self.temporal * dn / dp.clamp_min(tiny)).clamp(0, 1)
-            w1 = .5 + self.time.clamp(-.5, .5) * tg[..., None]
-            w0 = 1 - w1
-            h = full @ cs.unsqueeze(-3) + w0[..., None, None] * residual[..., 0:1, :, :] + w1[..., None, None] * residual[..., 1:2, :, :]
-
-        with self._stage("variance_synthesis"):
-            if self.adaptive_var:
-                path_energy = coef.abs().square().sum(-1) * mask
-                total_path_energy = path_energy.sum(-1)
-                mean_ret = (ret * path_energy).sum(-1) / total_path_energy.clamp_min(tiny)
-                mean_ret = torch.where(total_path_energy > 0, mean_ret, 1.0 / max(1, self.a)).clamp_min(self.var_floor)
-                ret_scale = mean_ret[..., None, None]
-                ret_sqrt = ret_scale.sqrt()
-            else:
-                ret_scale = 1.0
-                ret_sqrt = 1.0
-
-            Jd = Fb @ (gain[..., None] * U)
-            V = (cross * gain[..., None, :]) @ Fb.mH
-            if torch.is_grad_enabled():
-                eff = full - w0[..., None, None] * Jd[..., 0:1, :, :] - w1[..., None, None] * Jd[..., 1:2, :, :]
-            else:
-                eff = full
-                eff.sub_(w0[..., None, None] * Jd[..., 0:1, :, :])
-                eff.sub_(w1[..., None, None] * Jd[..., 1:2, :, :])
-            ac = (eff @ C.unsqueeze(-3) * eff.conj()).sum(-1).real * ret_scale
-            direct = gain_sq.sum(-1) / M
-            ret_res_var = ret_res.clamp_min(self.var_floor)
-            rv = (w0.square() * direct[..., 0, None] + w1.square() * direct[..., 1, None]) * ret_res_var[..., None]
-            crossfull = w0[..., None, None] * V[..., 0:1, :, :].transpose(-1, -2) + w1[..., None, None] * V[..., 1:2, :, :].transpose(-1, -2)
-            varnorm = (ac + rv[..., None] + 2 * ret_sqrt * ret_res_var.sqrt()[..., None, None] * (eff * crossfull).sum(-1).real).clamp_min(0)
-            var = varnorm[..., None] * nv[..., None, None, :]
-        return h.transpose(-1, -2), var.transpose(-1, -2).clamp_min(0)
-
-class LegacyDelayDopplerCore(nn.Module):
-    """Inputs [B,R,G,2,A,M], output [B,R,G,T,A,N].
-
-    Each G is an independent TX/stream. Doppler is cycles per pilot epoch gap.
-    Only full periodic uniform combs and common pilot epochs are supported.
-    """
-    def __init__(self, n, bins, cp, times, *, paths=20, oversample=8, margin=12,
-                 stop_scale=3., residual_scale=3., ridge=1e-6, refine_steps=3,
-                 doppler_limit=.005, spatial_scale=.125, residual_time_shrink=1.5,
-                 pool_residual_power=True, adaptive_stop=True, adaptive_var=True,
-                 riemannian_residual=True, karcher_steps=3, snr_pivot=15.0, var_floor=0.35,
-                 num_rows=4, num_cols=4, dtype=torch.float32, device='cpu'):
-        super().__init__()
-        if not (isinstance(paths, int) and 1 <= paths <= 24 and oversample in (4, 8, 16)
-                and isinstance(margin, int) and margin >= 0 and isinstance(refine_steps, int)
-                and 0 <= refine_steps <= 4 and 0 < doppler_limit <= .15 and stop_scale > 0
-                and residual_scale >= 0 and ridge > 0 and spatial_scale >= 0
-                and residual_time_shrink >= 0 and num_rows >= 1 and num_cols >= 1
-                and isinstance(karcher_steps, int) and 1 <= karcher_steps <= 10
-                and snr_pivot > 0 and 0.0 <= var_floor <= 1.0
-                and all(math.isfinite(x) for x in (stop_scale, residual_scale, ridge, doppler_limit, spatial_scale, residual_time_shrink, snr_pivot, var_floor))):
-            raise ValueError('invalid estimator settings')
-        bins = torch.as_tensor(bins, dtype=torch.long, device='cpu')
-        if bins.ndim != 2 or bins.shape[-1] < 4:
-            raise ValueError('expected uniform pilot comb')
-        self.n = int(n)
-        self.m = int(bins.shape[-1])
-        self.paths = paths
-        self.os = oversample
-        self.rows = int(num_rows)
-        self.cols = int(num_cols)
-        self.a = self.rows * self.cols
-        # Scale pursuit threshold mildly with Doppler search width to avoid noise peaks at low SNR.
-        if adaptive_stop:
-            doppler_factor = 1.0 + 0.10 * min(1.0, max(0.0, (float(doppler_limit) - 0.005) / 0.095))
-            self.stop = float(stop_scale) * doppler_factor
-        else:
-            self.stop = float(stop_scale)
-        self.residual = float(residual_scale)
-        self.ridge = float(ridge)
-        self.refine_steps = refine_steps
-        self.nu_limit = float(doppler_limit)
-        self.spatial = float(spatial_scale)
-        self.temporal = float(residual_time_shrink)
-        self.pool_residual_power = bool(pool_residual_power)
-        self.adaptive_var = bool(adaptive_var)
-        self.var_floor = float(var_floor)
-        self.riemannian_residual = bool(riemannian_residual)
-        self.riemannian_filter = (
-            RiemannianSpatialFilter(steps=karcher_steps, alpha=0.75, subbands=8, snr_pivot=snr_pivot)
-            if self.riemannian_residual else None
-        )
-        spacing = bins.diff(dim=-1)
-        if not (spacing == spacing[0, 0]).all() or spacing[0, 0] < 1 or self.m * int(spacing[0, 0]) != self.n or paths >= self.m:
-            raise ValueError('full periodic uniform comb with fewer paths than tones required')
-        self.lo = -margin
-        self.hi = min(int(cp) + margin, self.m - margin - 1)
-        if self.hi <= 0 or margin >= self.m // 2:
-            raise ValueError('ambiguous delay support')
-        self.negative = margin * oversample
-        q = torch.arange(self.m * oversample)
-        search = (q <= self.hi * oversample) | (q >= (self.m - margin) * oversample)
-        pilot = torch.arange(self.m, dtype=torch.float64) * int(spacing[0, 0])
-        target = torch.arange(self.n, dtype=torch.float64)[None, :] - bins[:, 0, None]
-        lags = torch.arange(self.lo, self.hi + 1, dtype=torch.float64)
-        F = torch.exp((-2j * math.pi / self.n) * pilot[:, None] * lags[None, :])
-        J = F.mH / self.m
-        Fb = torch.exp((-2j * math.pi / self.n) * target[:, :, None] * lags[None, None, :])
-        time = torch.as_tensor(times, dtype=torch.float64, device='cpu')
-        if time.ndim != 1:
-            raise ValueError('time axis must be one-dimensional')
-        epoch = torch.tensor([-.5, .5], dtype=torch.float64)
-        nu = torch.linspace(-doppler_limit, doppler_limit, 5, dtype=torch.float64)
-        mix = torch.exp(-2j * math.pi * nu[:, None] * epoch[None, :]) / 2
-
-        pf = (-2j * math.pi / self.n) * pilot.repeat(2)[:, None]
-        pt = (2j * math.pi) * epoch.repeat_interleave(self.m)[:, None]
-        ridge_eye = (self.ridge * 2 * self.m) * torch.eye(paths, dtype=torch.complex128)
-        gn_damping = 1e-3 * torch.eye(2 * paths, dtype=torch.float64)
-
-        cd = torch.complex128 if dtype == torch.float64 else torch.complex64
-
-        def buf(name, x):
-            self.register_buffer(
-                name,
-                x.to(device=device, dtype=cd if x.is_complex() else dtype if x.is_floating_point() else x.dtype),
-                persistent=False,
-            )
-
-        for name, x in [
-            ('search', search), ('pilot', pilot), ('target', target), ('time', time),
-            ('epoch', epoch), ('mix', mix), ('J', J), ('Fb', Fb),
-            ('ridge_eye', ridge_eye), ('gn_damping', gn_damping),
-            ('pf', pf), ('pt', pt),
-            ('row', torch.arange(self.rows, dtype=torch.float64)),
-            ('col', torch.arange(self.cols, dtype=torch.float64)),
-        ]:
-            buf(name, x)
-
-    def _atoms(self, tau, nu, mask=None):
-        f = torch.exp((-2j * math.pi / self.n) * self.pilot[:, None] * tau[..., None, :])
-        t = torch.exp(2j * math.pi * self.epoch[:, None] * nu[..., None, :])
-        atoms = (t[..., :, None, :] * f[..., None, :, :]).flatten(-3, -2)
-        return atoms if mask is None else atoms * mask[..., None, :]
-
-    def _spatial(self, coef, noise):
-        """Data-dependent phase-aligned separable UPA shrink; returns (shrunk_coef, var_retention)."""
-        if self.spatial == 0 or self.a == 1:
-            return coef, coef.real.new_ones(*coef.shape[:-1])
-        c = coef.reshape(*coef.shape[:-1], self.rows, self.cols)
-        tiny = torch.finfo(coef.real.dtype).tiny
-        dr = torch.angle((c[..., 1:, :] * c[..., :-1, :].conj()).sum((-2, -1))) if self.rows > 1 else torch.zeros_like(c[..., 0, 0].real)
-        dc = torch.angle((c[..., :, 1:] * c[..., :, :-1].conj()).sum((-2, -1))) if self.cols > 1 else torch.zeros_like(dr)
-        # 2-step alternating coherent projection onto the separable UPA manifold.
-        # Engineering alternating projection; no global convergence theorem is asserted.
-        for _ in range(2):
-            if self.rows > 1:
-                c_r = (c * torch.exp(-1j * dc[..., None, None] * self.col[None, :])).sum(-1)
-                dr = torch.angle((c_r[..., 1:] * c_r[..., :-1].conj()).sum(-1))
-            if self.cols > 1:
-                c_c = (c * torch.exp(-1j * dr[..., None, None] * self.row[:, None])).sum(-2)
-                dc = torch.angle((c_c[..., 1:] * c_c[..., :-1].conj()).sum(-1))
-        u = torch.exp(1j * (dr[..., None, None] * self.row[:, None] + dc[..., None, None] * self.col[None, :])).flatten(-2) / math.sqrt(self.a)
-        p = u * (u.conj() * coef).sum(-1, keepdim=True)
-        d = coef - p
-        innovation = d.abs().square().mean(-1, keepdim=True)
-        g = (1 - self.spatial * noise.mean(-1, keepdim=True) * (1 - 1 / self.a) / innovation.clamp_min(tiny)).clamp(0, 1)
-        # Effective variance retention: rank-1 keeps 1/A, diffuse keeps g^2 * (1 - 1/A).
-        ret = (1.0 / self.a) + (1.0 - 1.0 / self.a) * g.squeeze(-1).square()
-        return p + g * d, ret
-
-    def forward(self, z, v):
-        B, R, G, K, A, M = z.shape
-        if K != 2 or A != self.a or M != self.m:
-            raise ValueError('unexpected pilot geometry')
-        y = z.permute(0, 1, 2, 3, 5, 4).reshape(B, R, G, 2 * M, A)
-        nv = v.mean(dim=(3, 5))
-        floor = nv.mean(-1) / (2 * M)
-        eps = torch.finfo(v.dtype).eps
-        tiny = torch.finfo(v.dtype).tiny
-        os_sq = float(self.os ** 2)
-        n_fft = M * self.os
-        norm_thresh = math.sqrt(2 * M) * 1e-3
-
-        res = y
-        basis = y.new_zeros(B, R, G, 2 * M, self.paths)
-        delays = []
-        dopplers = []
-        alive = []
-        initial_peak = None
-
-        for step in range(self.paths):
-            r = res.reshape(B, R, G, 2, M, A)
-            r_ifft = torch.fft.ifft(r, n=n_fft, dim=-2)
-            comb_ifft = torch.einsum('dk,...kqa->...dqa', self.mix, r_ifft)
-            power = comb_ifft.abs().square().mean(-1) * os_sq
-            power = power.masked_fill(~self.search, -1.)
-            flat = power.flatten(-2)
-            ix = flat.argmax(-1)
-            di = ix // n_fft
-            fi = ix % n_fft
-            pk = flat.gather(-1, ix[..., None]).squeeze(-1)
-            base_off = di * n_fft
-            left = flat.gather(-1, (base_off + (fi - 1) % n_fft)[..., None]).squeeze(-1)
-            right = flat.gather(-1, (base_off + (fi + 1) % n_fft)[..., None]).squeeze(-1)
-            l = left.clamp_min(tiny).log()
-            c = pk.clamp_min(tiny).log()
-            rr = right.clamp_min(tiny).log()
-            den = l - 2 * c + rr
-            delta = torch.where((left > 0) & (right > 0) & (den < -eps), (.5 * (l - rr) / den.clamp_max(-eps)).clamp(-.5, .5), 0.)
-            tau = (fi.to(v.dtype) + delta) / self.os
-            tau = torch.where(fi >= n_fft - self.negative, tau - M, tau).clamp(self.lo, self.hi)
-
-            f = torch.exp((-2j * math.pi / self.n) * self.pilot * tau[..., None])
-            epoch_coef = (f.conj()[..., None, :, None] * r).mean(-2)
-            nu = (torch.angle((epoch_coef[..., 1, :] * epoch_coef[..., 0, :].conj()).sum(-1)) / (2 * math.pi)).clamp(-self.nu_limit, self.nu_limit)
-            if initial_peak is None:
-                initial_peak = pk.clamp_min(0)
-            q = self._atoms(tau[..., None], nu[..., None]).squeeze(-1)
-            if step > 0:
-                b_view = basis[..., :step]
-                q = q - (b_view @ (b_view.mH @ q.unsqueeze(-1))).squeeze(-1)
-                q = q - (b_view @ (b_view.mH @ q.unsqueeze(-1))).squeeze(-1)
-            norm = q.abs().square().sum(-1).sqrt()
-            active = (pk > torch.maximum(self.stop * floor, 1e-7 * initial_peak)) & (norm > norm_thresh) & torch.isfinite(pk)
-            q = q / norm.clamp_min(eps)[..., None] * active[..., None]
-            if step < self.paths - 1:
-                res = res - q[..., None] * (q.conj().unsqueeze(-2) @ res)
-                basis[..., step] = q
-            delays.append(tau)
-            dopplers.append(nu)
-            alive.append(active)
-
-        tau = torch.stack(delays, -1)
-        nu = torch.stack(dopplers, -1)
-        mask = torch.stack(alive, -1)
         D = self._atoms(tau, nu, mask)
 
         def fit(d):
@@ -705,12 +333,12 @@ class LegacyDelayDopplerCore(nn.Module):
         inv, coef, res = fit(D)
         res_energy = res.abs().square().sum((-2, -1))
 
-        # Joint variable-projection GN with 1-step backtracking line search.
+        nv_sum = nv.sum(-1, keepdim=True)
         for _ in range(self.refine_steps):
             deriv = torch.cat((self.pf * D, self.pt * D), -1)
             jac = deriv - D @ (inv @ deriv)
             gc = coef.conj() @ coef.transpose(-1, -2)
-            gram_c = gc.repeat(*([1] * (gc.ndim - 2)), 2, 2)
+            gram_c = gc.tile(2, 2)
             H = ((jac.mH @ jac) * gram_c).real
             j_res = jac.mH @ res
             rhs = torch.cat((
@@ -718,10 +346,9 @@ class LegacyDelayDopplerCore(nn.Module):
                 (coef.conj() * j_res[..., self.paths:, :]).sum(-1).real,
             ), -1)
             c_diag = inv.abs().square().sum(-1)
-            path_noise = (c_diag * nv.sum(-1, keepdim=True)).clamp_min(tiny)
+            path_noise = (c_diag * nv_sum).clamp_min(tiny)
             path_snr = coef.abs().square().sum(-1) / path_noise
-            # SNR-adaptive diagonal damping; no viscosity convergence theorem is asserted.
-            visc = (0.25 / (1.0 + path_snr)).repeat(*([1] * (path_snr.ndim - 1)), 2)
+            visc = (0.25 / (1.0 + path_snr)).tile(2)
             scale = H.diagonal(dim1=-2, dim2=-1).clamp_min(eps).sqrt()
             Hs = H / scale[..., None] / scale[..., None, :]
             damping = self.gn_damping + torch.diag_embed(visc)
@@ -739,8 +366,8 @@ class LegacyDelayDopplerCore(nn.Module):
             r_energy = r.abs().square().sum((-2, -1))
             accept = r_energy < res_energy
 
-            # Backtracking half-step for streams where full step overshot.
-            if not accept.all():
+            # CUDA: avoid a host synchronization; accepted streams retain full steps.
+            if (y.is_cuda and not getattr(self, "conditional_half_step", False)) or not accept.all():
                 tau_h = (tau + 0.5 * da).clamp(self.lo, self.hi)
                 nu_h = (nu + 0.5 * db).clamp(-self.nu_limit, self.nu_limit)
                 D_h = self._atoms(tau_h, nu_h, mask)
@@ -766,20 +393,21 @@ class LegacyDelayDopplerCore(nn.Module):
 
         C = inv @ inv.mH
         coef_noise = C.diagonal(dim1=-2, dim2=-1).real[..., None] * nv[..., None, :]
-        if getattr(self, "audit_disable_upa", False):
-            cs, ret = coef, coef.real.new_ones(*coef.shape[:-1])
-        else:
-            cs, ret = self._spatial(coef, coef_noise)
+        cs, ret = self._spatial(coef, coef_noise)
 
         F = torch.exp((-2j * math.pi / self.n) * self.target[None, None, :, :, None] * tau[..., None, :])
         T = torch.exp(2j * math.pi * self.time[:, None] * nu[..., None, :])
-        full = (T[..., :, None, :] * F[..., None, :, :]) * mask[..., None, None, :]
+        full = T[..., :, None, :] * F[..., None, :, :]
+        if torch.is_grad_enabled():
+            full = full * mask[..., None, None, :]
+        else:
+            full.mul_(mask[..., None, None, :])
 
         r = res.reshape(B, R, G, 2, M, A)
         d = D.reshape(B, R, G, 2, M, self.paths)
         iv = inv.reshape(B, R, G, self.paths, 2, M).transpose(-3, -2)
+        # Keep separate GEMMs to preserve accumulation order.
         tap = self.J @ r
-
         U = self.J @ d
         cross = iv @ self.J.mH
         residual_tap_norm = (1 / M + (U @ C.unsqueeze(-3) * U.conj()).sum(-1).real - 2 * (U * cross.transpose(-1, -2)).sum(-1).real).clamp_min(0)
@@ -798,22 +426,24 @@ class LegacyDelayDopplerCore(nn.Module):
         if self.riemannian_filter is not None and self.a > 1 and self.spatial > 0:
             nv_mean = nv.mean(-1, keepdim=True)
             W_s, ret_res = self.riemannian_filter.estimate_filter(y, nv_mean, nv_mean / M)
-            residual = torch.einsum('...ij,...j->...i', W_s[..., None, None, :, :], residual)
+            # Contiguous batched GEMM (replaces slow 7D broadcast einsum)
+            residual = residual @ W_s.transpose(-1, -2).unsqueeze(-3)
         else:
             ret_res = y.real.new_ones(B, R, G)
         diff = (residual[..., 1, :, :] - residual[..., 0, :, :]) * .5
         dp = diff.abs().square().mean((-2, -1))
-        dn = (gain.square() * nf).sum(-1).mean(-1) * .5 * ret_res
+        gain_sq = gain.square()
+        dn = (gain_sq * nf).sum(-1).mean(-1) * .5 * ret_res
         tg = (1 - self.temporal * dn / dp.clamp_min(tiny)).clamp(0, 1)
         w1 = .5 + self.time.clamp(-.5, .5) * tg[..., None]
         w0 = 1 - w1
         h = full @ cs.unsqueeze(-3) + w0[..., None, None] * residual[..., 0:1, :, :] + w1[..., None, None] * residual[..., 1:2, :, :]
 
-        # Account for spatial-shrinkage variance reduction adaptively across SNR regimes.
         if self.adaptive_var:
             path_energy = coef.abs().square().sum(-1) * mask
-            mean_ret = (ret * path_energy).sum(-1) / path_energy.sum(-1).clamp_min(tiny)
-            mean_ret = torch.where(path_energy.sum(-1) > 0, mean_ret, 1.0 / max(1, self.a)).clamp_min(self.var_floor)
+            total_path_energy = path_energy.sum(-1)
+            mean_ret = (ret * path_energy).sum(-1) / total_path_energy.clamp_min(tiny)
+            mean_ret = torch.where(total_path_energy > 0, mean_ret, 1.0 / max(1, self.a)).clamp_min(self.var_floor)
             ret_scale = mean_ret[..., None, None]
             ret_sqrt = ret_scale.sqrt()
         else:
@@ -829,14 +459,13 @@ class LegacyDelayDopplerCore(nn.Module):
             eff.sub_(w0[..., None, None] * Jd[..., 0:1, :, :])
             eff.sub_(w1[..., None, None] * Jd[..., 1:2, :, :])
         ac = (eff @ C.unsqueeze(-3) * eff.conj()).sum(-1).real * ret_scale
-        direct = gain.square().sum(-1) / M
+        direct = gain_sq.sum(-1) / M
         ret_res_var = ret_res.clamp_min(self.var_floor)
         rv = (w0.square() * direct[..., 0, None] + w1.square() * direct[..., 1, None]) * ret_res_var[..., None]
         crossfull = w0[..., None, None] * V[..., 0:1, :, :].transpose(-1, -2) + w1[..., None, None] * V[..., 1:2, :, :].transpose(-1, -2)
         varnorm = (ac + rv[..., None] + 2 * ret_sqrt * ret_res_var.sqrt()[..., None, None] * (eff * crossfull).sum(-1).real).clamp_min(0)
         var = varnorm[..., None] * nv[..., None, None, :]
         return h.transpose(-1, -2), var.transpose(-1, -2).clamp_min(0)
-
 
 
 from sionna.phy.ofdm import BasePilotChannelEstimator, LSChannelEstimator
@@ -944,7 +573,6 @@ class _CompactEstimator(BasePilotChannelEstimator):
             residual = (local - intercept[..., None] - slope[..., None] * dx).abs()
             standardized = residual * inv_std
             new_weights = base * (self.huber_cutoff / standardized.clamp_min(1e-8)).clamp(max=1.0)
-            trace_metric("huber_fixed_point_residual", (new_weights - weights).square().mean().sqrt())
             weights = (1.0 - km_alpha) * weights + km_alpha * new_weights
         intercept, slope, a, good = fit(weights)
         residual2 = (local - intercept[..., None] - slope[..., None] * dx).abs().square()
@@ -980,7 +608,7 @@ class _SDDEFullGrid(BaseChannelEstimator, _PilotGroupMixin):
                  residual_time_shrink: float = 1.5, pool_residual_power: bool = True,
                  adaptive_stop: bool = True, riemannian_residual: bool = True, karcher_steps: int = 3,
                  snr_pivot: float = 15.0, var_floor: float = 0.35, num_rows: int = 4, num_cols: int = 4,
-                 gate_limit: float = 2.5, err_var_scale: Optional[float] = None, huber_alpha: float = 0.75, core_version: str = "optimized",
+                 gate_limit: float = 2.5, err_var_scale: Optional[float] = None, huber_alpha: float = 0.75,
                  precision: Optional[Precision] = None, device: Optional[str] = None) -> None:
         super().__init__(resource_grid, precision=precision, device=device)
         if not math.isfinite(gate_limit) or gate_limit < 1:
@@ -1023,7 +651,7 @@ class _SDDEFullGrid(BaseChannelEstimator, _PilotGroupMixin):
         pp = pilots.reshape(self._num_groups, self._num_pilots).gather(1, ix).abs().square()
         if not torch.allclose(pp, pp[:, :1].expand_as(pp), rtol=1e-5, atol=1e-7):
             raise ValueError('constant pilot energy per stream required')
-        self._core = (DelayDopplerCore if core_version == "optimized" else LegacyDelayDopplerCore)(
+        self._core = DelayDopplerCore(
             self._fft_size, f[:, 0], int(resource_grid.cyclic_prefix_length),
             (torch.arange(self._num_symbols, dtype=torch.float64) - times.to(torch.float64).mean()) / float(times[1] - times[0]),
             paths=paths, oversample=oversample, margin=margin, stop_scale=stop_scale, residual_scale=residual_scale,
@@ -1069,12 +697,6 @@ class _SDDEFullGrid(BaseChannelEstimator, _PilotGroupMixin):
         e = e.index_select(-1, self._eff).permute(0, 1, 4, 2, 3, 5).reshape_as(h.real)
         weight = weight.reshape(B, R, 1, self._num_tx, self._num_streams, 1, 1)
         valid = torch.isfinite(h) & torch.isfinite(e) & (e >= 0)
-        if AUDIT_TRACE is not None:
-            trace_metric("fallback_gate_fraction", (weight < 1).float())
-            trace_metric("invalid_fraction", (~valid).float())
-        if getattr(self, "audit_disable_fallback", False):
-            return h, e.clamp_min(0) * self._err_var_scale
-
         if ((weight < 1).any() | (~valid).any()):
             hc, vc = self._compact(y, no)
             weight = torch.where(valid, weight, 0.)
@@ -1087,11 +709,149 @@ class _SDDEFullGrid(BaseChannelEstimator, _PilotGroupMixin):
 
         return h, e.clamp_min(0) * self._err_var_scale
 
-class SDDEGC(_SDDEFullGrid):
-    """Publication-closure SDDE-GC variant; identical frozen estimator settings.
+class SDDEChannelEstimator(_SDDEFullGrid):
+    r"""Channel estimator that fits off-grid delay-Doppler paths shared by all receive antennas.
 
-    The graph optimization is active on CUDA and the conditional half-step
-    is active on CPU and CUDA. No training or external assets are required.
+    This estimator implements the method proposed in:
+
+    .. container:: bibliography-box
+
+        .. bibliography::
+            :filter: key == "shokri2026sdde"
+            :list: bullet
+
+    .. rubric:: TL;DR
+
+    The estimator models the channel of every transmit stream as a small
+    number of paths. Each path has a delay and a Doppler shift, which are
+    common to all receive antennas, and one complex coefficient per receive
+    antenna. Delays and Doppler shifts are not restricted to a grid. The
+    estimator requires no training and no stored assets. It is the variant
+    that the paper calls SDDE-GC.
+
+    The estimator processes the LS estimates at the pilots of the two
+    pilot-carrying OFDM symbols in the following steps:
+
+    1. Paths are found one after another. The residual of each pilot symbol
+       is transformed to the delay domain by a zero-padded IFFT, the two pilot
+       symbols are combined for five Doppler hypotheses, and the power is
+       averaged over the receive antennas. The delay of the strongest peak is
+       refined by parabolic interpolation, and the Doppler shift is computed
+       from the phase difference between the two pilot symbols. A path is kept
+       only if its peak exceeds a multiple of the noise floor.
+    2. The path coefficients are computed by ridge-regularized least squares.
+       The delays and Doppler shifts of all paths are then refined jointly by
+       damped Gauss-Newton steps. A step is accepted only if it reduces the
+       energy of the fit residual; otherwise half the step is tried.
+    3. For every path, the part of the coefficient vector that a planar-wave
+       steering vector of the receive array does not explain is shrunk.
+    4. The paths are evaluated on all subcarriers and all OFDM symbols.
+    5. The part of the LS estimates that the paths do not explain is
+       transformed to integer delay taps. Each tap is scaled by
+       :math:`\max(0, 1 - c\,\sigma^2/P)`, where :math:`P` is the tap power,
+       :math:`\sigma^2` its noise variance, and :math:`c` is
+       ``residual_scale``. The result is transformed back to all subcarriers,
+       filtered across the receive antennas, interpolated between the two
+       pilot symbols, and added to the result of step 4.
+    6. If the estimate deviates from the LS estimates at the pilots by more
+       than ``gate_limit`` times the noise variance, the estimate of this
+       stream is blended with a fallback estimate. The fallback is a robust
+       local linear regression over neighboring pilots, followed by linear
+       interpolation.
+
+    On CUDA devices, step 1 is recorded as a CUDA graph in the first call and
+    replayed in later calls. This requires disabled gradients and the same
+    input shape in all calls of one instance.
+
+    .. rubric:: Supported System Geometry
+
+    - Exactly two OFDM symbols carry pilots, and they are the same for all
+      transmit streams.
+    - Every transmit stream uses the same uniformly spaced subcarrier comb in
+      both pilot symbols. The comb spacing times the number of pilots per
+      pilot symbol equals the FFT size.
+    - Pilots of different transmit streams occupy different resource elements.
+    - All pilots of one transmit stream have the same energy.
+    - ``paths`` is smaller than the number of pilots per pilot symbol.
+    - The number of receive antennas equals ``num_rows * num_cols``.
+
+    .. rubric:: Error Variance
+
+    The returned error variance is the noise variance propagated through the
+    linear fit for the estimated delays and Doppler shifts. It does not
+    include the error of the path model.
+
+    :param resource_grid: Resource grid defining the OFDM dimensions and pilot
+        pattern.
+    :param paths: Maximum number of paths per transmit stream, between 1
+        and 24.
+    :param oversample: Zero-padding factor of the IFFT that forms the delay
+        search grid. One of 4, 8, or 16.
+    :param margin: Number of samples by which the delay window extends below
+        zero and above the cyclic-prefix length. The window applies to the
+        path search and to the delay taps of step 5.
+    :param stop_scale: A path is kept only if its peak power exceeds
+        ``stop_scale`` times the noise floor. See ``adaptive_stop``.
+    :param residual_scale: Scale :math:`c` of the noise variance in the gain
+        of the delay taps of step 5.
+    :param ridge: Positive ridge regularization of the least-squares fit of
+        the path coefficients, relative to the number of pilots of one
+        transmit stream.
+    :param refine_steps: Number of Gauss-Newton steps, between 0 and 4.
+    :param doppler_limit: Largest magnitude of the Doppler shift of a path, in
+        cycles per interval between the two pilot symbols. At most 0.15.
+    :param spatial_scale: Scale of the noise variance in the shrinkage of
+        step 3. If zero, step 3 and the filter across the receive antennas of
+        step 5 are skipped.
+    :param residual_time_shrink: Scale of the noise variance in the decision
+        between interpolation and averaging in step 5. The residual part is
+        averaged over the two pilot symbols if their difference does not
+        exceed ``residual_time_shrink`` times the noise variance, and is
+        interpolated linearly otherwise, with a continuous transition.
+    :param pool_residual_power: If `True`, the tap power of step 5 is averaged
+        over the two pilot symbols.
+    :param adaptive_stop: If `True`, ``stop_scale`` is multiplied by a factor
+        that grows linearly from 1 at ``doppler_limit`` 0.005 to 1.1 at
+        ``doppler_limit`` 0.1.
+    :param riemannian_residual: If `True`, the filter across the receive
+        antennas of step 5 is applied. It is a Wiener filter computed from the
+        Karcher mean of the spatial covariance matrices of up to eight blocks
+        of pilots.
+    :param karcher_steps: Number of iterations for the Karcher mean, between 1
+        and 10.
+    :param snr_pivot: The filter across the receive antennas is a weighted sum
+        of the Wiener filter, with weight :math:`1/(1+\mathrm{SNR}/s)`, and
+        the identity, with the remaining weight, where :math:`s` is
+        ``snr_pivot``.
+    :param var_floor: Lower bound, between 0 and 1, of the factors by which
+        the shrinkage of steps 3 and 5 reduces the error variance.
+    :param num_rows: Number of rows of the planar receive array.
+    :param num_cols: Number of columns of the planar receive array. The
+        antenna index is ``row * num_cols + column``.
+    :param gate_limit: Threshold of step 6, at least 1. The fallback estimate
+        is used alone from twice this value.
+    :param err_var_scale: If `None`, the error variance of the paths is
+        multiplied by the factor by which the shrinkage of step 3 reduces it.
+        If a positive number, this factor is not applied and the complete
+        error variance is multiplied by this number.
+    :param huber_alpha: Relaxation factor, larger than 0 and at most 1, of the
+        iterative reweighting in the fallback estimator.
+    :param precision: Precision used for internal calculations and outputs. If
+        `None`, :attr:`~sionna.phy.config.Config.precision` is used.
+    :param device: Device used for tensor operations. If `None`,
+        :attr:`~sionna.phy.config.Config.device` is used.
+
+    :input y: [batch_size, num_rx, num_rx_ant, num_ofdm_symbols, fft_size], `torch.complex`.
+        Observed resource grid.
+    :input no: [batch_size, num_rx, num_rx_ant] or only the first n>=0 dims, `torch.float`.
+        Variance of the AWGN.
+
+    :output h_hat: [batch_size, num_rx, num_rx_ant, num_tx, num_streams_per_tx, num_ofdm_symbols, num_effective_subcarriers], `torch.complex`.
+        Channel estimates across the entire resource grid for all
+        transmitters and streams.
+    :output err_var: Same shape as ``h_hat``, `torch.float`.
+        Channel estimation error variance across the entire resource grid
+        for all transmitters and streams.
     """
     def __init__(self, resource_grid: ResourceGrid, *, paths: int = 20, oversample: int = 8, margin: int = 12,
                  stop_scale: float = 3., residual_scale: float = 3., ridge: float = 1e-6, refine_steps: int = 3,
@@ -1109,7 +869,7 @@ class SDDEGC(_SDDEFullGrid):
             riemannian_residual=riemannian_residual, karcher_steps=karcher_steps,
             snr_pivot=snr_pivot, var_floor=var_floor, num_rows=num_rows,
             num_cols=num_cols, gate_limit=gate_limit, err_var_scale=err_var_scale,
-            huber_alpha=huber_alpha, core_version="optimized", precision=precision,
+            huber_alpha=huber_alpha, precision=precision,
             device=device,
         )
         self._core.graph_pursuit = str(self.device).startswith("cuda")

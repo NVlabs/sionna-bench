@@ -30,6 +30,7 @@ _RUNS = (
     _Run("delfeld2025"),
     _Run("lyu2026"),
     _Run("wei2017"),
+    _Run("shokri2026"),
     _Run("melgar2022", ("--method", "model2"), has_assets=True),
     _Run("melgar2022", ("--method", "model3"), has_assets=True),
     _Run("li2020", has_assets=True),

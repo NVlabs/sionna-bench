@@ -17,17 +17,17 @@ from sionna.bench.mimo_ofdm_chest.benchmarking.result_store import (
 )
 from sionna.bench.mimo_ofdm_chest.configs import SystemConfig, smoke_config, umi_3gpp_config
 
-from .estimator import SDDEGC
+from .estimator import SDDEChannelEstimator
 
 PAPER_SLUG = "shokri2026"
 
 
-def run_benchmark(cfg: SystemConfig = umi_3gpp_config, *, result_name: str = SDDEGC.__name__, smoke: bool = False) -> dict[str, np.ndarray]:
+def run_benchmark(cfg: SystemConfig = umi_3gpp_config, *, result_name: str = SDDEChannelEstimator.__name__, smoke: bool = False) -> dict[str, np.ndarray]:
     """Evaluate and record the exact fixed inference parameters."""
-    if result_name != SDDEGC.__name__:
+    if result_name != SDDEChannelEstimator.__name__:
         raise ValueError("Result name must match the contributed estimator class.")
     effective = resolve_constructor_arguments(
-        SDDEGC,
+        SDDEChannelEstimator,
         (
             "paths", "oversample", "margin", "stop_scale", "residual_scale",
             "ridge", "refine_steps", "doppler_limit", "spatial_scale",
@@ -39,10 +39,10 @@ def run_benchmark(cfg: SystemConfig = umi_3gpp_config, *, result_name: str = SDD
     )
     output = Path(prepare_paper_result_dir(cfg, PAPER_SLUG, smoke=smoke))
     result = evaluate_channel_estimator(
-        SDDEGC, cfg, output / f"{result_name}.npz", estimator_kwargs=effective
+        SDDEChannelEstimator, cfg, output / f"{result_name}.npz", estimator_kwargs=effective
     )
     record_result(
-        cfg, PAPER_SLUG, SDDEGC, result_name=result_name,
+        cfg, PAPER_SLUG, SDDEChannelEstimator, result_name=result_name,
         constructor_arguments=effective, smoke=smoke,
     )
     return result
