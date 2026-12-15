@@ -11,4 +11,5 @@ Sparsity-Based Channel Estimators
 
    ~delfeld2025.RKHSChannelEstimator
    ~lyu2026.SparseDiffuseChannelEstimator
+   ~shokri2026.SDDEChannelEstimator
    ~wei2017.SBLChannelEstimator

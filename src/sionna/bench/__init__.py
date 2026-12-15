@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         DNNChannelEstimator,
         InterpolatedDNNChannelEstimator,
     )
+    from .mimo_ofdm_chest.papers.shokri2026 import SDDEChannelEstimator
     from .mimo_ofdm_chest.papers.wei2017 import SBLChannelEstimator
 
 
@@ -32,6 +33,7 @@ _ESTIMATOR_MODULES = {
     "LSCombEstimator": ".mimo_ofdm_chest.papers.coleri2002",
     "ReEsNetChannelEstimator": ".mimo_ofdm_chest.papers.li2020",
     "SBLChannelEstimator": ".mimo_ofdm_chest.papers.wei2017",
+    "SDDEChannelEstimator": ".mimo_ofdm_chest.papers.shokri2026",
     "SparseDiffuseChannelEstimator": ".mimo_ofdm_chest.papers.lyu2026",
     "SpatialGMMChannelEstimator": ".mimo_ofdm_chest.papers.koller2022",
     "SpectralGMMChannelEstimator": ".mimo_ofdm_chest.papers.koller2022",

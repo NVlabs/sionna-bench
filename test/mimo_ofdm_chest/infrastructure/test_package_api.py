@@ -15,6 +15,7 @@ _ESTIMATOR_MODULES = {
     "LSCombEstimator": "sionna.bench.mimo_ofdm_chest.papers.coleri2002",
     "ReEsNetChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.li2020",
     "SBLChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.wei2017",
+    "SDDEChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.shokri2026",
     "SparseDiffuseChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.lyu2026",
     "SpatialGMMChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.koller2022",
     "SpectralGMMChannelEstimator": "sionna.bench.mimo_ofdm_chest.papers.koller2022",

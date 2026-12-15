@@ -31,13 +31,13 @@ const SOURCE_INFO = {
     reference: "Sionna built-in channel estimators.",
   },
   balevi2020: {
-    order: 10,
+    order: 11,
     title: "Untrained Neural Network",
     short: "Balevi 2020",
     reference: `E. Balevi, A. Doshi, and J. G. Andrews, "Massive MIMO Channel Estimation With an Untrained Deep Neural Network," IEEE Transactions on Wireless Communications, vol. 19, no. 3, pp. 2079-2090, March 2020.`,
   },
   baur2022: {
-    order: 9,
+    order: 10,
     title: "Variational Auto-Encoder",
     short: "Baur 2022",
     reference: `M. Baur, B. Fesl, M. Koller, and W. Utschick, "Variational Autoencoder Leveraged MMSE Channel Estimation," 2022 56th Asilomar Conference on Signals, Systems, and Computers.`,
@@ -61,13 +61,13 @@ const SOURCE_INFO = {
     reference: `O. Edfors, M. Sandell, J.-J. van de Beek, S. K. Wilson, and P. O. Börjesson, "Analysis of DFT-based channel estimators for OFDM," Research Report, 1996.`,
   },
   li2020: {
-    order: 8,
+    order: 9,
     title: "Residual Neural Network",
     short: "Li 2020",
     reference: `L. Li, H. Chen, H.-H. Chang, and L. Liu, "Deep Residual Learning Meets OFDM Channel Estimation," IEEE Wireless Communications Letters, vol. 9, no. 5, pp. 615-618, 2020.`,
   },
   melgar2022: {
-    order: 7,
+    order: 8,
     title: "Deep Neural Networks",
     short: "Melgar 2022",
     reference: `A. Melgar, A. de la Fuente, L. Carro-Calvo, O. Barquero-Perez, and E. Morgado, "Deep Neural Network: An Alternative to Traditional Channel Estimators in Massive MIMO Systems," IEEE Transactions on Cognitive Communications and Networking, vol. 8, no. 2, pp. 657-671, 2022.`,
@@ -91,10 +91,16 @@ const SOURCE_INFO = {
     reference: `L. Lyu, M. Ferreira Da Costa, and U. Mitra, "Atomic Hybrid Sparse/Diffuse Channel Estimation and Cramer-Rao Bounds Analysis," arXiv:2605.01825v1, 2026`,
   },
   fesl2024: {
-    order: 11,
+    order: 12,
     title: "Diffusion Model",
     short: "Fesl 2024",
     reference: `B. Fesl, M. Baur, F. Strasser, M. Joham, and W. Utschick, "Diffusion-Based Generative Prior for Low-Complexity MIMO Channel Estimation," IEEE Wireless Communications Letters, 2024`
+  },
+  shokri2026: {
+    order: 7,
+    title: "Delay-Doppler Pursuit",
+    short: "Shokri 2026",
+    reference: `M. Shokri, "SDDE: Training-Free Joint Delay–Doppler–Spatial Channel Estimation for High-Mobility MIMO-OFDM With Supplementary Measured-Pilot Evaluation," https://doi.org/10.5281/zenodo.25159554, 2026`
   }
 };
 
@@ -328,6 +334,7 @@ function selectionPresetRunIds(presetId, scenario) {
           "delfeld2025",
           "wei2017",
           "lyu2026",
+          "shokri2026",
         ].includes(source);
       }
       if (presetId === "latent") {

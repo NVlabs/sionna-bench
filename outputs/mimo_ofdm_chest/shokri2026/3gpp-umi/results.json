@@ -1,0 +1,36 @@
+{
+  "results_schema_version": 1,
+  "scenario_id": "3gpp-umi",
+  "config_fingerprint": "4f774132bba964e4d31fe64a10374b020db5abd5c13a5e564b4e62bf258a4efc",
+  "results": {
+    "SDDEChannelEstimator": {
+      "file": "SDDEChannelEstimator.npz",
+      "estimator_class": "sionna.bench.mimo_ofdm_chest.papers.shokri2026.estimator.SDDEChannelEstimator",
+      "constructor_arguments": {
+        "adaptive_stop": true,
+        "doppler_limit": 0.102,
+        "err_var_scale": null,
+        "gate_limit": 2.5,
+        "huber_alpha": 0.75,
+        "karcher_steps": 3,
+        "margin": 12,
+        "num_cols": 4,
+        "num_rows": 4,
+        "oversample": 8,
+        "paths": 20,
+        "pool_residual_power": true,
+        "refine_steps": 3,
+        "residual_scale": 3.0,
+        "residual_time_shrink": 1.5,
+        "ridge": 1e-06,
+        "riemannian_residual": true,
+        "snr_pivot": 15.0,
+        "spatial_scale": 0.125,
+        "stop_scale": 3.0,
+        "var_floor": 0.35
+      },
+      "assets": [],
+      "updated_at": "2026-12-15 13:02:52"
+    }
+  }
+}
