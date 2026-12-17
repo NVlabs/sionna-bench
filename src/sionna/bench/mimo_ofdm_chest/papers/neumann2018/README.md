@@ -2,8 +2,8 @@
 
 Publication: D. Neumann, T. Wiese, and W. Utschick,
 “Learning the MMSE Channel Estimator,”
-*IEEE Transactions on Signal Processing*, vol. 66, no. 11, pp. 2905–2917, June 2018, [DOI: 10.1109/TSP.2018.2799194](https://doi.org/10.1109/TSP.2018.2799194).
-[[IEEE](https://ieeexplore.ieee.org/document/8319483)] [[arXiv](https://arxiv.org/abs/1707.05674)] [[Author Code](https://github.com/tum-msv/learning-mmse-est)]
+*IEEE Transactions on Signal Processing*, vol. 66, no. 11, pp. 2905–2917, June 2018, [DOI: 10.1109/TSP.2018.2799164](https://doi.org/10.1109/TSP.2018.2799164).
+[[arXiv](https://arxiv.org/abs/1707.05674)] [[Author Code](https://github.com/tum-msv/learning-mmse-est)]
 
 ## Abstract
 
@@ -14,7 +14,7 @@ circulant array covariances and shift-invariant angular power spectra, the
 optimal filter reduces to a two-layer circular-convolution operator in the
 transformed spatial-frequency domain with $\mathcal{O}(M \log M)$ complexity.
 Replacing the analytic gridded weights by learned circular-convolution kernels
-yields an extraordinarily compact learned MMSE filter (`4 K` trainable real
+yields a compact learned MMSE filter (`4 K` trainable real
 scalars per SNR checkpoint) that compensates for finite-aperture and multi-path
 departures from shift invariance.
 
@@ -78,11 +78,11 @@ Compilation tier:
 
 - `CirculantMLChannelEstimator` and shared-SNR `LearnedMMSEChannelEstimator`
   (`model_noise_variances=None`) are **Tier A** (`torch.compile(..., fullgraph=True)`).
-- Per-SNR `LearnedMMSEChannelEstimator` is **Tier B**: scalar SNR-index routing
-  is isolated behind `@torch.compiler.disable`, while LS extraction, 2D FFT
-  transforms, circular-convolution filtering, adjoint reconstruction, and Sionna
-  interpolation execute inside `torch.compile(..., backend="eager", fullgraph=False)`
-  with exact eager/compiled agreement across `single` and `double` precisions.
+- Per-SNR `LearnedMMSEChannelEstimator` uses **Tier B** compilation with
+  `fullgraph=False`. Checkpoint selection runs outside the compiled graph.
+  Each pilot snapshot uses the nearest checkpoint in log noise variance.
+  Mixed-SNR batches are grouped by checkpoint and restored to their original
+  order. Noise variance must be equal across antennas within each snapshot.
 
 ## Modifications and Omissions
 
@@ -123,88 +123,37 @@ explicit external `--asset-root`:
   manifest.json, neumann2018_params.npz
 ```
 
-1. **Immutable training bank:** Generated once on `umi_3gpp_config` with `6,400`
-   independent training and `256` independent validation realizations
-   (propagation seeds `18250000` and `18260000`), yielding `7,987,200` training
-   and `319,488` validation pilot snapshots (`1,248` active pilot vectors per
-   realization). Frozen training-population `channel_power` is
-   `1.644109249269215`. Dataset manifest SHA-256:
-   `3ee350166e6aa9d511206a7b7d69fa2a106edc1607c3967745f6bc499e84780a`.
-2. **Algorithm Optuna study:** Ten complete serial TPE trials (`0` failed, `0`
-   pruned, sampler seed `18300000`, startup `5`, cached probe seed `18310000`
-   with `3×4` realizations at `{-10, -5, 0, 5, 10}` dB weighted by
-   `10**(SNR/10)`) searched `learning_rate` logarithmically over `[1e-5, 3e-3]`
-   and `optimizer_batch_size` over `{4096, 8192, 16384, 32768}` (20-epoch cap,
-   `1,048,576` deterministic shuffled snapshots/epoch, patience 5, relative min
-   delta `1e-4`, Algorithm 2 100-step `2×2 -> 4×4` hierarchical warm-start).
-   Trial 9 won with raw `learning_rate = 0.00198470842390078` and
-   `optimizer_batch_size = 4096` (probe weighted NMSE `0.0062932784`). On the
-   independent `63×4` paired validation stream (seed `18320000`), the rounded
-   recipe `(0.00198, 4096)` achieved paired weighted NMSE `0.0063592479` versus
-   `0.0066458439` for the `(0.002, 16384)` incumbent and was strictly adopted.
-3. **Canonical 11-SNR filter bank:** Trained with the selected default recipe
-   (`learning_rate = 0.00198`, `optimizer_batch_size = 4096`) in `622.19 s` on
-   one NVIDIA GeForce RTX 4070 Laptop GPU (CUDA 12.8, PyTorch `2.11.0+cu128`,
-   Sionna `2.1.0`, Python `3.12.6`). Model manifest SHA-256:
-   `b8fe7ae1be250480d2e23f6147ac1b2f0abb160a48d47acba2182966f827940c`; payload
-   (`neumann2018_params.npz`, `11 × 256 = 2,816` float32 parameters total)
-   SHA-256: `4dc16f4a20010082d42d66e2cceaba7a1ba0a9fc93b0801c34422fff6324c0b8`.
-4. **Detector-facing variance calibration:** With the 11-SNR bank frozen, ten
-   TPE trials searched `err_var_scale` logarithmically over `[1e-3, 1]` on 10 dB
-   codeword BLER (`63×4` cached realizations, calibration seed `18330000`,
-   sampler seed `18350000`). Trial 1 won at raw `0.3507041486827055` (BLER
-   `0.0333994709`). Rounded candidate `0.351` beat uncalibrated incumbent `1.0`
-   on the independent `63×4` paired validation cohort (seed `18340000`) with
-   BLER `0.0191798942` versus `0.0214947090` and was adopted as the constructor
-   default.
+The canonical recipe uses 6,400 training and 256 validation realizations.
+Training uses a learning rate of `0.00198` and an optimizer batch size of
+`4096`. See [the implementation report](reports/implementation_report.md)
+for validation checks and [the plan](reports/plan.md) for seed assignments.
 
-## Benchmark Run
+## Run the estimator
 
-Prepare canonical assets and run the canonical 3GPP UMi evaluation with:
+Install the benchmark dependencies from the repository root. Keep assets and
+results outside the checkout. The following Bash example uses a CUDA device.
 
 ```bash
-python -m sionna.bench.mimo_ofdm_chest.papers.neumann2018.run_benchmark \
-  --prepare-assets --asset-root "$ASSET_ROOT" --device cuda:0
-
-python -m sionna.bench.mimo_ofdm_chest.papers.neumann2018.run_benchmark \
-  --asset-root "$ASSET_ROOT" --device cuda:0
+module=sionna.bench.mimo_ofdm_chest.papers.neumann2018.run_benchmark
+root="$HOME/sionna-bench-data/neumann2018"
+mkdir -p "$root"
+python -m "$module" --device cuda:0 --smoke --asset-root "$root/smoke" --prepare-assets
+python -m "$module" --device cuda:0 --smoke --asset-root "$root/smoke" --output-dir "$root/smoke-results"
 ```
 
-Smoke preparation and evaluation use `--smoke --prepare-assets --asset-root "$ASSET_ROOT"`
-followed by `--smoke --asset-root "$ASSET_ROOT"`. The training-free circulant-ML
-baseline can be evaluated directly via `--method circulant_ml`.
+For a full 3GPP UMi evaluation, prepare the filter bank once. Compare the
+10 dB calibration with unscaled LS variance across the same SNR sweep.
+Keep the assets and evaluation seed fixed and write each run separately.
 
-Canonical `umi_3gpp_config` results (`52` PRBs, `14` OFDM symbols, pilots
-`(2, 11)`, `4×4` BS array, `4` UEs, `63×4 = 252` realizations per SNR, setup
-seed `42`, evaluation seed `2026`, config fingerprint
-`4f774132bba964e4d31fe64a10374b020db5abd5c13a5e564b4e62bf258a4efc`, result NPZ
-SHA-256 `780ba28f14ca85bc43fd20e9b6c159dc04951a740eb95c409f2da6637368f660`):
+```bash
+python -m "$module" --device cuda:0 --asset-root "$root/assets" --prepare-assets
+for scale in 1.0 0.351; do
+  python -m "$module" --device cuda:0 --asset-root "$root/assets" \
+    --err-var-scale "$scale" --output-dir "$root/scale-$scale"
+done
+python -m "$module" --device cuda:0 --method circulant_ml --output-dir "$root/circulant-ml"
+```
 
-| Eb/N0 (dB) | LearnedMMSE NMSE | LearnedMMSE BER | LearnedMMSE BLER | CirculantML NMSE |
-| -: | -: | -: | -: | -: |
-| -10.0 | 0.089777132 | 0.224742958 | 0.952050265 | 0.150610112 |
-| -7.5 | 0.056135968 | 0.177842094 | 0.875992063 | 0.096525720 |
-| -5.0 | 0.035090481 | 0.128950146 | 0.739087302 | 0.061291535 |
-| -2.5 | 0.023395256 | 0.085521725 | 0.540013228 | 0.038483535 |
-| 0.0 | 0.015126968 | 0.050627148 | 0.347222222 | 0.023893111 |
-| 2.5 | 0.010167147 | 0.027577985 | 0.206679894 | 0.014662385 |
-| 5.0 | 0.006643960 | 0.013903519 | 0.108465608 | 0.008898766 |
-| 7.5 | 0.004278388 | 0.006184304 | 0.051256614 | 0.005358520 |
-| 10.0 | 0.002977432 | 0.002625628 | 0.020833333 | 0.003219041 |
-| 12.5 | 0.001830366 | 0.001114567 | 0.007936508 | 0.001952274 |
-| 15.0 | 0.001143683 | 0.000561452 | 0.004960317 | 0.001217776 |
-
-Despite requiring only **256 trainable scalars per SNR** (`1.0 KB`),
-`LearnedMMSEChannelEstimator` reduces NMSE consistently across all 11 SNRs
-relative to `CirculantMLChannelEstimator` (by `40.4%` at `-10 dB` and `36.7%`
-at `0 dB`) and ranks **10th to 15th out of 22 entries** across `-10..15 dB`
-(`[11, 11, 12, 15, 14, 13, 12, 12, 11, 10, 10]`), outperforming
-`DiffusionChannelEstimator` (`fesl2024`, `55,025` parameters) at `-10` and
-`-7.5 dB`, `ReEsNetChannelEstimator` (`li2020`) from `10` to `15 dB`,
-`DeepPriorChannelEstimator` (`balevi2020`) at `12.5` and `15 dB`, and all LS /
-Coleri baselines across the entire SNR sweep.
-
-Detailed equation mapping, study records, and verification audits are documented
-in [reports/paper_summary.md](reports/paper_summary.md),
-[reports/plan.md](reports/plan.md), and
-[reports/implementation_report.md](reports/implementation_report.md).
+Compare BLER at each SNR. The scale affects detector confidence, so channel
+estimates and NMSE should agree within numerical tolerance. The 10 dB tuning
+alone does not establish improvement at other SNRs.
