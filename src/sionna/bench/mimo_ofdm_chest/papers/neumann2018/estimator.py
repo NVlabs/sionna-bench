@@ -226,7 +226,7 @@ class LearnedMMSEChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
 
     - D. Neumann, T. Wiese, and W. Utschick, "Learning the MMSE Channel
       Estimator," *IEEE Transactions on Signal Processing*, vol. 66, no. 11,
-      pp. 2905--2917, June 2018, DOI: ``10.1109/TSP.2018.2799194``.
+      pp. 2905--2917, June 2018, DOI: ``10.1109/TSP.2018.2799164``.
 
     .. rubric:: TL;DR
 
@@ -415,19 +415,28 @@ class LearnedMMSEChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
         return net
 
     @torch.compiler.disable
-    def _select_model_index(self, norm_noise_var: torch.Tensor) -> int:
-        """Select nearest SNR-matched checkpoint outside the compiled tensor graph."""
-        if not bool(torch.isfinite(norm_noise_var).all()) or bool(
-            (norm_noise_var < 0.0).any()
-        ):
+    def _model_groups(
+        self, norm_var: torch.Tensor
+    ) -> list[tuple[int, torch.Tensor | None]]:
+        """Group snapshots by nearest log-variance checkpoint, preserving row IDs."""
+        if not bool(torch.isfinite(norm_var).all()) or bool((norm_var < 0).any()):
             raise ValueError("Pilot noise variances must be finite and nonnegative.")
-        mean_var = norm_noise_var.mean().clamp_min(
-            torch.finfo(norm_noise_var.dtype).tiny
-        )
-        log_dist = torch.abs(
-            torch.log(mean_var) - torch.log(self._model_norm_noise_variances)
-        )
-        return int(torch.argmin(log_dist).item())
+        if not torch.equal(norm_var, norm_var[:, :1].expand_as(norm_var)):
+            raise ValueError("Each pilot must have equal noise variance across antennas.")
+        if norm_var.shape[0] == 0:
+            return []
+        noise = norm_var[:, 0].clamp_min(torch.finfo(norm_var.dtype).tiny)
+        log_bank = torch.log(self._model_norm_noise_variances)
+        # Avoid a snapshots-by-models allocation for the standard single-SNR run.
+        if bool((noise == noise[0]).all()):
+            index = torch.argmin(torch.abs(torch.log(noise[0]) - log_bank))
+            return [(int(index.item()), None)]
+        distances = torch.abs(torch.log(noise)[:, None] - log_bank)
+        indices = torch.argmin(distances, dim=1)
+        return [
+            (i, torch.nonzero(indices == i, as_tuple=True)[0])
+            for i in torch.unique(indices).tolist()
+        ]
 
     def _apply_learned_filter(
         self,
@@ -444,9 +453,7 @@ class LearnedMMSEChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
             self._spectral_shape,
         )
         if self._model_norm_noise_variances.numel() == 0:
-            # Shared-model mode uses Theorem 1 Eq. (17) sufficient statistic |Q y|^2 / sigma^2
-            # regularized as log(1 + |Q y|^2 / sigma^2) is NOT in the paper; use Eq. (17)
-            # bounded via |Q y_norm|^2 / (norm_noise_var + 1.0) -> exact Wiener shrinkage input
+            # Match the shared model's training normalization in asset.py.
             denom = (1.0 + norm_noise_var[:, 0]).reshape(-1, 1, 1)
             stat = (y_q.real.square() + y_q.imag.square()) / denom
         else:
@@ -487,11 +494,19 @@ class LearnedMMSEChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
         norm_var = flat_var / self._channel_power
 
         if self._model_norm_noise_variances.numel() == 0:
-            net = self._models[0]
+            denoised = self._apply_learned_filter(flat_h, norm_var, self._models[0])
         else:
-            net = self._models[self._select_model_index(norm_var[:, 0])]
+            denoised = torch.empty_like(flat_h)
+            for index, rows in self._model_groups(norm_var):
+                net = self._models[index]
+                if rows is None:
+                    denoised = self._apply_learned_filter(flat_h, norm_var, net)
+                else:
+                    filtered = self._apply_learned_filter(
+                        flat_h.index_select(0, rows), norm_var.index_select(0, rows), net
+                    )
+                    denoised.index_copy_(0, rows, filtered)
 
-        denoised = self._apply_learned_filter(flat_h, norm_var, net)
         grouped_out = denoised.reshape_as(grouped_h).movedim(-1, -2).unsqueeze(-1)
         grouped_err_out = (
             self._err_var_scale * grouped_var.movedim(-1, -2).unsqueeze(-1)
