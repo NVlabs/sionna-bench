@@ -3,7 +3,7 @@
 Publication: D. Neumann, T. Wiese, and W. Utschick,
 “Learning the MMSE Channel Estimator,”
 *IEEE Transactions on Signal Processing*, vol. 66, no. 11, pp. 2905–2917, June 2018,
-[DOI: 10.1109/TSP.2018.2799194](https://doi.org/10.1109/TSP.2018.2799194).
+[DOI: 10.1109/TSP.2018.2799164](https://doi.org/10.1109/TSP.2018.2799164).
 Preprint: [arXiv:1707.05674](https://arxiv.org/abs/1707.05674).
 Author reference implementation: `https://github.com/tum-msv/learning-mmse-est` (3-clause BSD).
 
