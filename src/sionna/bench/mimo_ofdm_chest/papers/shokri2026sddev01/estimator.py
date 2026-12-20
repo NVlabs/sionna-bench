@@ -1554,3 +1554,110 @@ class SSDEChannelEstimator(
 
 __version__ = "0.1"
 __all__ = ["SSDEChannelEstimator"]
+
+
+# ==========================================================
+# Sionna Bench integration adapter (not part of frozen source).
+# The first 73,397 bytes above are the exact archived V0.1
+# implementation (see README.md for its SHA-256).
+# ==========================================================
+from inspect import signature as _signature
+
+
+class SANADSDDEV01ChannelEstimator(SSDEChannelEstimator):
+    """Typed, fixed-configuration adapter for the published SANAD SDDE V0.1.
+
+    The original estimator owns all inference and algorithmic settings.
+    The keyword arguments expose the effective publication values for the
+    shared result store and allow those recorded values to be replayed.
+    Different algorithmic values are rejected; there is no tuning path.
+    Only the standard Sionna precision and device are forwarded.
+
+    :param resource_grid: Sionna resource grid with two common orthogonal
+        equal-energy uniform-comb pilot epochs and a configured 4x4 BS array.
+    :param precision: Sionna numerical precision; defaults to global settings.
+    :param device: Sionna device; defaults to global settings.
+
+    :input y: [batch, rx, rx_ant, ofdm_symbol, fft_bin], complex tensor.
+    :input no: AWGN variance broadcastable to the Sionna pilot estimator.
+    :output h_hat: [batch, rx, rx_ant, tx, stream, ofdm_symbol, effective_bin],
+        complex tensor.
+    :output err_var: Same shape as h_hat, real nonnegative variance proxy.
+    """
+
+    def __init__(
+        self,
+        resource_grid: ResourceGrid,
+        *,
+        paths: int = 20,
+        oversample: int = 8,
+        margin: int = 12,
+        stop_scale: float = 4.0,
+        residual_scale: float = 3.6,
+        ridge: float = 0.002,
+        refine_steps: int = 3,
+        doppler_limit: float = 0.006,
+        spatial_scale: float = 0.3,
+        residual_time_shrink: float = 3.0,
+        pool_residual_power: bool = True,
+        adaptive_stop: bool = True,
+        riemannian_residual: bool = True,
+        karcher_steps: int = 3,
+        snr_pivot: float = 15.0,
+        var_floor: float = 0.35,
+        num_rows: int = 4,
+        num_cols: int = 4,
+        gate_limit: float = 2.0,
+        err_var_scale: Optional[float] = None,
+        huber_alpha: float = 0.75,
+        snr_adaptive: bool = True,
+        snr_transition_db: float = 3.0,
+        snr_temperature_db: float = 2.0,
+        v5_adaptive_stop: bool = True,
+        v5_adaptive_ridge: bool = True,
+        ridge_transition_db: float = 24.0,
+        ridge_temperature_db: float = 2.0,
+        collect_diagnostics: bool = False,
+        path_adaptive_ridge: bool = True,
+        path_snr_pivot: float = 10.0,
+        projection_pursuit: bool = True,
+        complementary_adaptation: bool = True,
+        v8_transition_db: float = 10.0,
+        v8_temperature_db: float = 2.0,
+        napcs_beta: float = 0.125,
+        jnar_debias: bool = True,
+        ncrr_eta: float = 0.25,
+        carr_kappa: float = 4.0,
+        acarr_kappa_low: float = 4.0,
+        acarr_kappa_high: float = 0.5,
+        acarr_transition_db: float = 20.0,
+        acarr_temperature_db: float = 3.0,
+        nacr_strength: float = 0.1,
+        nacr_high: float = 0.2,
+        cacr_eta: float = 0.125,
+        nassr_relax: float = 0.1,
+        nassr_beta: float = 0.75,
+        precision: Optional[Precision] = None,
+        device: Optional[str] = None,
+    ) -> None:
+        # Reconstructible metadata is not a second configuration path.
+        # The preserved original constructor selects all numerical values.
+        supplied = locals()
+        changed = [
+            name for name, expected in _SDDE_V01_FIXED_ARGUMENTS.items()
+            if supplied[name] != expected
+        ]
+        if changed:
+            raise ValueError(
+                "SANAD SDDE V0.1 settings are frozen: " + ", ".join(changed)
+            )
+        super().__init__(resource_grid, precision=precision, device=device)
+
+
+_SDDE_V01_FIXED_ARGUMENTS = {
+    name: parameter.default
+    for name, parameter in _signature(SANADSDDEV01ChannelEstimator).parameters.items()
+    if name not in ("resource_grid", "precision", "device")
+}
+
+__all__ = ["SANADSDDEV01ChannelEstimator"]

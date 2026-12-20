@@ -1,32 +1,94 @@
 # SANAD Doppler–Delay Estimator (SDDE) V0.1 — Shokri (2026)
 
 **Publication:** Majdi Ahmad Shokri, *SANAD Doppler–Delay Estimator (SDDE) V0.1: A Computationally Efficient Training-Free Channel Estimator for MIMO-OFDM Systems*.
-Paper preprint (author manuscript, not peer reviewed): [10.5281/zenodo.25441340](https://doi.org/10.5281/zenodo.25441340).
-Software and reproducibility archive (published separately): [10.5281/zenodo.25439718](https://doi.org/10.5281/zenodo.25439718).
+
+- Author preprint (not peer reviewed): [10.5281/zenodo.25441340](https://doi.org/10.5281/zenodo.25441340).
+- Published software and reproducibility archive: [10.5281/zenodo.25439718](https://doi.org/10.5281/zenodo.25439718).
 
 ## Method and supported geometry
 
-The frozen, training-free estimator reconstructs the full MIMO-OFDM channel using joint delay–Doppler processing, spatial covariance and support regularization. It requires no downloaded weights or training assets. The canonical supported configuration is NVIDIA's normalized 3GPP UMi uplink (3 km/h), single polarization, 4×4 BS UPA, four UEs with one stream each, 52 PRBs / 624 subcarriers, 15 kHz spacing, 14 OFDM symbols, and orthogonal uniform comb pilots in two epochs (symbols 2 and 11). No arbitrary-pilot or high-mobility leaderboard claim is made.
+The method combines the inherited training-free joint fractional delay–Doppler full-grid reconstruction, spatial shrinkage and robust fallback with bounded support-admission relaxation, path-reliability penalties, noise-adaptive ridge regularization and correlation-aware coefficient regularization. These additional mechanisms, selected using author-side development data, distinguish this contribution from the previously merged SDDE-GC method (PR #3); the paper's inherited V19-D development control is not identical to SDDE-GC. No downloaded weights, learned parameters, offline inference assets, or training are required.
 
-## Implementation and frozen settings
+The canonical configuration is NVIDIA's normalized 3GPP UMi uplink at 3 km/h, single polarization, 4×4 BS UPA, four UEs with one stream each, 52 PRBs / 624 subcarriers, 15 kHz spacing, 14 OFDM symbols, and orthogonal full uniform periodic comb pilots at two common epochs (symbols 2 and 11). The original geometry checks require equal-energy pilots per stream, the same full comb at both epochs, resolvable delay support and the configured 16 receive antennas. Arbitrary pilot patterns, other receive geometries, high-mobility generalization and measured-channel performance are not claimed. The nonnegative error variance is an estimator-specific uncertainty proxy, not a calibrated posterior.
 
-The exact paper archive source is included without modification. Its historical public Python class is `SSDEChannelEstimator`; its contribution result stem `SANADSDDEV01ChannelEstimator` is distinct from the earlier SDDE-GC contribution. SHA-256 of estimator.py:
+## Implementation, frozen source and author-selected settings
+
+The contributed class, `SANADSDDEV01ChannelEstimator`, inherits the archived `SSDEChannelEstimator` and its original full-grid `BaseChannelEstimator` implementation. It provides a typed, fixed-configuration Sionna Bench constructor and exports only the new public class. The original spelling is kept inside the archived code for source integrity; the public class, runner result name and NPZ stem all match.
+
+The first **73,397 bytes** of `estimator.py` are the original, unmodified source file (including all original classes and code). They have SHA-256:
 
 ```
 c1a389037c910f358bde39984770c88aa4b5eede3707651718573104aaf15d45
 ```
 
-The original constructor freezes these five settings:
+Only an integration adapter is appended. The complete integrated file therefore has a different SHA-256:
 
-| Parameter | Value |
+```
+c67cecdc3b427510b4f7378acea0e18db0314469321f150ae29ef305c0dfcc03
+```
+
+The public adapter accepts the 48 behavior-relevant values below only at the exact publication settings; all conflicting values are rejected. It delegates construction to the original class with only the standard runtime `precision` and `device` arguments. The archived constructors select the numerical settings as before. The typed signature exposes those effective values for `resolve_constructor_arguments()` and result-store replay without introducing another configuration or tuning path.
+
+The five new V0.1 choices are author-selected: `nacr_strength=0.10`, `nacr_high=0.20`, `cacr_eta=0.125`, `nassr_relax=0.10`, `nassr_beta=0.75`. Every remaining value is an inherited or frozen effective default of the original implementation, not a setting reselected on canonical test results.
+
+| Effective constructor argument | Value |
 |---|---:|
-| nacr_strength | 0.10 |
-| nacr_high | 0.20 |
-| cacr_eta | 0.125 |
-| nassr_relax | 0.10 |
-| nassr_beta | 0.75 |
+| `paths` | `20` |
+| `oversample` | `8` |
+| `margin` | `12` |
+| `stop_scale` | `4.0` |
+| `residual_scale` | `3.6` |
+| `ridge` | `0.002` |
+| `refine_steps` | `3` |
+| `doppler_limit` | `0.006` |
+| `spatial_scale` | `0.3` |
+| `residual_time_shrink` | `3.0` |
+| `pool_residual_power` | `True` |
+| `adaptive_stop` | `True` |
+| `riemannian_residual` | `True` |
+| `karcher_steps` | `3` |
+| `snr_pivot` | `15.0` |
+| `var_floor` | `0.35` |
+| `num_rows` | `4` |
+| `num_cols` | `4` |
+| `gate_limit` | `2.0` |
+| `err_var_scale` | `None` |
+| `huber_alpha` | `0.75` |
+| `snr_adaptive` | `True` |
+| `snr_transition_db` | `3.0` |
+| `snr_temperature_db` | `2.0` |
+| `v5_adaptive_stop` | `True` |
+| `v5_adaptive_ridge` | `True` |
+| `ridge_transition_db` | `24.0` |
+| `ridge_temperature_db` | `2.0` |
+| `collect_diagnostics` | `False` |
+| `path_adaptive_ridge` | `True` |
+| `path_snr_pivot` | `10.0` |
+| `projection_pursuit` | `True` |
+| `complementary_adaptation` | `True` |
+| `v8_transition_db` | `10.0` |
+| `v8_temperature_db` | `2.0` |
+| `napcs_beta` | `0.125` |
+| `jnar_debias` | `True` |
+| `ncrr_eta` | `0.25` |
+| `carr_kappa` | `4.0` |
+| `acarr_kappa_low` | `4.0` |
+| `acarr_kappa_high` | `0.5` |
+| `acarr_transition_db` | `20.0` |
+| `acarr_temperature_db` | `3.0` |
+| `nacr_strength` | `0.1` |
+| `nacr_high` | `0.2` |
+| `cacr_eta` | `0.125` |
+| `nassr_relax` | `0.1` |
+| `nassr_beta` | `0.75` |
 
-All other settings follow the immutable source and inherited defaults. The wrapper rejects attempts to override these five values, so the result store records an empty mapping of externally supplied constructor arguments. No tuning, numerical adaptation, version substitution, or modification of the frozen source is performed. Earlier development classes present in the archive are retained to preserve the exact bytes; only the final V0.1 class is exported and evaluated. No training or inference assets are required.
+The conditional half-step safeguard is enabled inside the original core; CUDA graph capture of the fixed-shape pursuit is selected by the device. Diagnostics are disabled. The adaptive variance path remains enabled via `err_var_scale=None`. No persistent assets are needed. The runner records all 48 effective algorithmic constructor values; the shared configuration already records runtime precision and device.
+
+## Validation and compile compatibility
+
+The original frozen code and runner were evaluated in the archived CPU/GPU smoke and author-side canonical NVIDIA L4 runs linked above. The new integration-only adapter has additionally been checked on a small, deterministic synthetic CPU resource grid with PyTorch 2.11.0+cpu and Sionna 2.1.0: original, adapter, and replay from the complete effective settings produced bit-identical channel estimates and error variances, and eager versus `torch.compile(backend="eager", fullgraph=False)` produced zero difference in both outputs. Data-dependent residual acceptance and fallback can create graph breaks; the original numerical paths are deliberately preserved. This supports Tier B CPU compiled execution on the tested fixture, not full-graph compilation or GPU/Inductor certification. The [implementation report](reports/implementation.md) records the reproducible focused checks and their limited scope.
+
+The archived canonical results used the historical class name and an empty map of external constructor overrides. Those archives are unchanged; the integration adapter and runner now record the complete effective settings. The archive is author-side evidence, not an official leaderboard result, and the independent preprint experiment uses a separate seed protocol. NVIDIA maintainers independently generate accepted canonical results. No canonical or smoke benchmark was rerun for the integration revision.
 
 ## Running the shared benchmark
 
@@ -37,6 +99,4 @@ python -m sionna.bench.mimo_ofdm_chest.papers.shokri2026sddev01.run_benchmark --
 python -m sionna.bench.mimo_ofdm_chest.papers.shokri2026sddev01.run_benchmark --device cuda:0
 ```
 
-The default runner uses the shared canonical 3GPP UMi configuration and result-store API. CPU/GPU smoke results are not canonical leaderboard entries. Case-insensitive public naming is SDDE V0.1; internal historical spelling is unchanged solely for source integrity.
-
-The contribution is distinct from the merged SDDE-GC method (PR #3). The archived author preprint's separately seeded experiments are not substituted for NVIDIA canonical evaluation. All public leaderboard generation and acceptance remain at the maintainers' discretion.
+The runner uses `smoke_config` only in smoke mode and `umi_3gpp_config` otherwise, selects the shared evaluator and writes through the shared result store. Smoke outputs are isolated from canonical outputs. The default inference parameters are fixed; no author-side tuning or regeneration of canonical outputs is required to submit the contribution.
