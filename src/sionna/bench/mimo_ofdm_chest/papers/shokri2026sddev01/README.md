@@ -1,8 +1,8 @@
 # SANAD Doppler–Delay Estimator (SDDE) V0.1 — Shokri (2026)
 
 **Publication:** Majdi Ahmad Shokri, *SANAD Doppler–Delay Estimator (SDDE) V0.1: A Computationally Efficient Training-Free Channel Estimator for MIMO-OFDM Systems*.
-Paper preprint: author manuscript prepared for arXiv submission; no public identifier yet. TechRxiv is temporarily closed to submissions. This is a draft contribution pending publication of the manuscript and software archive.
-Software/reproducibility DOI reserved: 10.5281/zenodo.25439718 (not registered until published).
+Paper preprint (author manuscript, not peer reviewed): [10.5281/zenodo.25441340](https://doi.org/10.5281/zenodo.25441340).
+Software and reproducibility archive (published separately): [10.5281/zenodo.25439718](https://doi.org/10.5281/zenodo.25439718).
 
 ## Method and supported geometry
 
@@ -39,4 +39,4 @@ python -m sionna.bench.mimo_ofdm_chest.papers.shokri2026sddev01.run_benchmark --
 
 The default runner uses the shared canonical 3GPP UMi configuration and result-store API. CPU/GPU smoke results are not canonical leaderboard entries. Case-insensitive public naming is SDDE V0.1; internal historical spelling is unchanged solely for source integrity.
 
-The contribution is distinct from the merged SDDE-GC method (PR #3). The archived IEEE paper's separately seeded experiments are not substituted for NVIDIA canonical evaluation. All public leaderboard generation and acceptance remain at the maintainers' discretion.
+The contribution is distinct from the merged SDDE-GC method (PR #3). The archived author preprint's separately seeded experiments are not substituted for NVIDIA canonical evaluation. All public leaderboard generation and acceptance remain at the maintainers' discretion.
