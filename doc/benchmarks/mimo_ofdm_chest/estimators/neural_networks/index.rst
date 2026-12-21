@@ -14,3 +14,4 @@ Neural Network-Based Channel Estimators
    ~fesl2024.DiffusionChannelEstimator
    ~melgar2022.DNNChannelEstimator
    ~melgar2022.InterpolatedDNNChannelEstimator
+   ~neumann2018.LearnedMMSEChannelEstimator

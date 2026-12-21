@@ -110,6 +110,7 @@ autosummary_context = {
         "sionna.bench.mimo_ofdm_chest.papers.melgar2022.DNNChannelEstimator",
         "sionna.bench.mimo_ofdm_chest.papers.melgar2022.InterpolatedDNNChannelEstimator",
         "sionna.bench.mimo_ofdm_chest.papers.li2020.ReEsNetChannelEstimator",
+        "sionna.bench.mimo_ofdm_chest.papers.neumann2018.LearnedMMSEChannelEstimator",
     },
     "statistical_asset_api_classes": {
         "sionna.bench.mimo_ofdm_chest.papers.koller2022.SpatialGMMChannelEstimator",
@@ -144,6 +145,10 @@ autosummary_context = {
             "generate_model3_training_data",
             "train_model3",
         ),
+        "sionna.bench.mimo_ofdm_chest.papers.neumann2018.LearnedMMSEChannelEstimator": (
+            "generate_training_data",
+            "train_model",
+        ),
     },
     "tuning_api_classes": {
         "sionna.bench.mimo_ofdm_chest.papers.edfors1996.TruncatedChannelEstimator",
@@ -159,6 +164,7 @@ autosummary_context = {
         "sionna.bench.mimo_ofdm_chest.papers.lyu2026.SparseDiffuseChannelEstimator",
         "sionna.bench.mimo_ofdm_chest.papers.wei2017.SBLChannelEstimator",
         "sionna.bench.mimo_ofdm_chest.papers.balevi2020.DeepPriorChannelEstimator",
+        "sionna.bench.mimo_ofdm_chest.papers.neumann2018.LearnedMMSEChannelEstimator",
     }
 }
 

@@ -36,6 +36,8 @@ _RUNS = (
     _Run("li2020", has_assets=True),
     _Run("baur2022", has_assets=True),
     _Run("balevi2020"),
+    _Run("neumann2018", has_assets=True),
+    _Run("neumann2018", ("--method", "circulant_ml")),
 )
 _PAPERS = tuple(dict.fromkeys(run.paper for run in _RUNS))
 

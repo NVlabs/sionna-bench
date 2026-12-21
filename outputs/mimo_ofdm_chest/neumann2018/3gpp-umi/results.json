@@ -1,0 +1,44 @@
+{
+  "results_schema_version": 1,
+  "scenario_id": "3gpp-umi",
+  "config_fingerprint": "4f774132bba964e4d31fe64a10374b020db5abd5c13a5e564b4e62bf258a4efc",
+  "results": {
+    "LearnedMMSEChannelEstimator": {
+      "file": "LearnedMMSEChannelEstimator.npz",
+      "estimator_class": "sionna.bench.mimo_ofdm_chest.papers.neumann2018.estimator.LearnedMMSEChannelEstimator",
+      "constructor_arguments": {
+        "activation": "relu",
+        "err_var_scale": 0.351,
+        "interpolation_type": "lin_time_avg",
+        "num_layers": 2,
+        "receive_array_shape": [
+          4,
+          4
+        ],
+        "transform_mode": "toeplitz"
+      },
+      "assets": [
+        {
+          "asset_type": "learned-mmse-filter-bank",
+          "artifact_id": "canonical",
+          "manifest_sha256": "bd7cb8a74cdc1f2eddb2614031f1296036c8706aa2af84889115513708c53bf7"
+        }
+      ],
+      "updated_at": "2026-12-21 12:42:04"
+    },
+    "CirculantMLChannelEstimator": {
+      "file": "CirculantMLChannelEstimator.npz",
+      "estimator_class": "sionna.bench.mimo_ofdm_chest.papers.neumann2018.estimator.CirculantMLChannelEstimator",
+      "constructor_arguments": {
+        "err_var_scale": 1.0,
+        "interpolation_type": "lin_time_avg",
+        "receive_array_shape": [
+          4,
+          4
+        ]
+      },
+      "assets": [],
+      "updated_at": "2026-12-21 12:42:56"
+    }
+  }
+}
