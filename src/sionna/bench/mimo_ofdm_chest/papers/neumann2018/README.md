@@ -141,19 +141,12 @@ python -m "$module" --device cuda:0 --smoke --asset-root "$root/smoke" --prepare
 python -m "$module" --device cuda:0 --smoke --asset-root "$root/smoke" --output-dir "$root/smoke-results"
 ```
 
-For a full 3GPP UMi evaluation, prepare the filter bank once. Compare the
-10 dB calibration with unscaled LS variance across the same SNR sweep.
-Keep the assets and evaluation seed fixed and write each run separately.
+For the full 3GPP UMi evaluation, prepare the filter bank once. Then run the
+learned estimator and the circulant ML estimator. Both runs write into the same
+result directory.
 
 ```bash
 python -m "$module" --device cuda:0 --asset-root "$root/assets" --prepare-assets
-for scale in 1.0 0.351; do
-  python -m "$module" --device cuda:0 --asset-root "$root/assets" \
-    --err-var-scale "$scale" --output-dir "$root/scale-$scale"
-done
-python -m "$module" --device cuda:0 --method circulant_ml --output-dir "$root/circulant-ml"
+python -m "$module" --device cuda:0 --asset-root "$root/assets" --output-dir "$root/results"
+python -m "$module" --device cuda:0 --method circulant_ml --output-dir "$root/results"
 ```
-
-Compare BLER at each SNR. The scale affects detector confidence, so channel
-estimates and NMSE should agree within numerical tolerance. The 10 dB tuning
-alone does not establish improvement at other SNRs.

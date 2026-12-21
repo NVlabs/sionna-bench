@@ -101,6 +101,12 @@ const SOURCE_INFO = {
     title: "Delay-Doppler Pursuit",
     short: "Shokri 2026",
     reference: `M. Shokri, "SDDE: Training-Free Joint Delay–Doppler–Spatial Channel Estimation for High-Mobility MIMO-OFDM With Supplementary Measured-Pilot Evaluation," https://doi.org/10.5281/zenodo.25159554, 2026`
+  },
+  neumann2018: {
+    order: 13,
+    title: "Learned MMSE Filter",
+    short: "Neumann 2018",
+    reference: `D. Neumann, T. Wiese, and W. Utschick, "Learning the MMSE Channel Estimator," IEEE Transactions on Signal Processing, vol. 66, no. 11, pp. 2905-2917, 2018.`,
   }
 };
 
@@ -347,6 +353,7 @@ function selectionPresetRunIds(presetId, scenario) {
           "baur2022",
           "balevi2020",
           "fesl2024",
+          "neumann2018",
         ].includes(source);
       }
       return false;

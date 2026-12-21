@@ -21,15 +21,21 @@ if TYPE_CHECKING:
         DNNChannelEstimator,
         InterpolatedDNNChannelEstimator,
     )
+    from .mimo_ofdm_chest.papers.neumann2018 import (
+        CirculantMLChannelEstimator,
+        LearnedMMSEChannelEstimator,
+    )
     from .mimo_ofdm_chest.papers.shokri2026 import SDDEChannelEstimator
     from .mimo_ofdm_chest.papers.wei2017 import SBLChannelEstimator
 
 
 _ESTIMATOR_MODULES = {
+    "CirculantMLChannelEstimator": ".mimo_ofdm_chest.papers.neumann2018",
     "DeepPriorChannelEstimator": ".mimo_ofdm_chest.papers.balevi2020",
     "DNNChannelEstimator": ".mimo_ofdm_chest.papers.melgar2022",
     "DiffusionChannelEstimator": ".mimo_ofdm_chest.papers.fesl2024",
     "InterpolatedDNNChannelEstimator": ".mimo_ofdm_chest.papers.melgar2022",
+    "LearnedMMSEChannelEstimator": ".mimo_ofdm_chest.papers.neumann2018",
     "LSCombEstimator": ".mimo_ofdm_chest.papers.coleri2002",
     "ReEsNetChannelEstimator": ".mimo_ofdm_chest.papers.li2020",
     "SBLChannelEstimator": ".mimo_ofdm_chest.papers.wei2017",

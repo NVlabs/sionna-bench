@@ -1065,6 +1065,7 @@ def train_model(
                 activation=activation,
                 num_layers=num_layers,
                 epochs=epochs,
+                max_examples_per_epoch=max_examples_per_epoch,
                 optimizer_batch_size=optimizer_batch_size,
                 learning_rate=learning_rate,
                 reg_coeff=reg_coeff,

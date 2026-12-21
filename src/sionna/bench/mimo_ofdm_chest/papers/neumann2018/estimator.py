@@ -224,9 +224,11 @@ class LearnedMMSEChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
 
     Implements the low-complexity learned MMSE channel estimator proposed in:
 
-    - D. Neumann, T. Wiese, and W. Utschick, "Learning the MMSE Channel
-      Estimator," *IEEE Transactions on Signal Processing*, vol. 66, no. 11,
-      pp. 2905--2917, June 2018, DOI: ``10.1109/TSP.2018.2799164``.
+    .. container:: bibliography-box
+
+        .. bibliography::
+            :filter: key == "neumann2018learning"
+            :list: bullet
 
     .. rubric:: TL;DR
 
@@ -522,8 +524,16 @@ class CirculantMLChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
     r"""Training-free circulant maximum-likelihood MMSE estimator (Neumann et al., 2018, Sec. VII-A).
 
     Implements the :math:`\mathcal{O}(M \log M)` closed-form circulant ML
-    channel estimator from Equations (35)--(37) of Neumann, Wiese, and
-    Utschick (2018) (extended to 2D uniform rectangular arrays via Appendix C):
+    channel estimator from Section VII-A of:
+
+    .. container:: bibliography-box
+
+        .. bibliography::
+            :filter: key == "neumann2018learning"
+            :list: bullet
+
+    The estimator applies Equations (35)--(37) of the paper, extended to 2D
+    uniform rectangular arrays via Appendix C:
 
     .. math::
 
@@ -536,9 +546,62 @@ class CirculantMLChannelEstimator(BasePilotChannelEstimator, _PilotGroupMixin):
         \right)
         \mathbf{F}\mathbf{y}.
 
+    Here :math:`\mathbf{y}` is the LS estimate of one user's channel at one
+    pilot resource element across the :math:`M` receive antennas,
+    :math:`\sigma^2` is its noise variance ``no / |pilot|**2``, and
+    :math:`\mathbf{F}` is the unitary 2D DFT over the rows and columns of the
+    receive array.
+
     Because this method requires no offline training assets, it compiles as a
     single full-graph **Tier A** ``torch.compile`` module and provides the
     paper's closed-form structured-covariance baseline.
+
+    .. rubric:: Supported System Geometry
+
+    The estimator processes every active pilot resource element of every user
+    independently, while jointly processing the corresponding receive-array
+    vector. It therefore supports different resource-grid sizes, pilot layouts,
+    UE counts, and OFDM-symbol counts, provided that the following hold:
+
+    - The resource grid contains at least one active nonzero pilot.
+    - The receive array is a single-polarized rectangular array whose
+      ``receive_array_shape`` matches ``num_rx_ant`` in Sionna's
+      ``row + rows * col`` antenna index convention.
+    - The noise variance is identical across the receive antennas of each pilot
+      resource element. The estimator uses the value of the first antenna.
+
+    .. rubric:: Deviations from the Paper
+
+    - The paper's simulations in Section VII evaluate uniform linear arrays
+      after unitary pilot decorrelation
+      :math:`\mathbf{y} = \mathbf{h} + \mathbf{z}`. Following Appendix C
+      (Uniform Rectangular Array), this implementation applies the unitary 2D
+      DFT to the LS estimate at each sparse OFDM pilot, with the noise variance
+      ``no / |pilot|**2``. Each pilot resource element is one snapshot
+      (:math:`T = 1`).
+    - The paper does not address interpolation between sparse OFDM pilots.
+      Off-pilot resource elements are reconstructed by ``interpolation_type``
+      (default ``"lin_time_avg"``).
+    - The paper does not specify detector-facing error variances. This
+      implementation returns, for all antennas of a pilot resource element,
+      ``err_var_scale`` times the mean over the DFT bins of
+      :math:`c^{\mathrm{ML}} \sigma^2 / (c^{\mathrm{ML}} + \sigma^2)`, which
+      is the posterior variance under the estimated circulant covariance.
+
+    :param resource_grid: Sionna resource grid defining the pilot pattern.
+    :param receive_array_shape: Physical ``(rows, cols)`` of the
+        single-polarized receive array. Sionna's antenna index is
+        ``row + rows * col``.
+    :param interpolation_type: Sionna interpolation policy. This argument is
+        ignored when ``interpolator`` is provided.
+    :param interpolator: Custom Sionna channel interpolator. If `None`, the
+        interpolator selected by ``interpolation_type`` is used.
+    :param err_var_scale: Multiplicative scale applied to the returned pilot
+        error variance. It does not affect ``h_hat`` or the NMSE.
+    :param precision: Precision used for Sionna channel estimation. If `None`,
+        :attr:`~sionna.phy.config.Config.precision` is used.
+    :param device: Device for Sionna channel estimation. If `None`,
+        :attr:`~sionna.phy.config.Config.device` is used.
     """
 
     def __init__(
