@@ -100,6 +100,15 @@ class DelayDopplerCore(nn.Module):
         else:
             self.stop = float(stop_scale)
         self.residual = float(residual_scale)
+        self.v5_adaptive_stop = False
+        self.v5_adaptive_ridge = False
+        self.ridge_transition_db = 18.0
+        self.ridge_temperature_db = 2.0
+        self.collect_diagnostics = False
+        self.diagnostics = []
+        self.snr_adaptive = False
+        self.snr_transition_db = 3.0
+        self.snr_temperature_db = 2.0
         self.ridge = float(ridge)
         self.refine_steps = refine_steps
         self.nu_limit = float(doppler_limit)
@@ -195,7 +204,7 @@ class DelayDopplerCore(nn.Module):
         ret = (1.0 / self.a) + (1.0 - 1.0 / self.a) * g.squeeze(-1).square()
         return p + g * d, ret
 
-    def _pursuit(self, y, floor):
+    def _pursuit(self, y, floor, weight=None):
         B, R, G, L, A = y.shape
         M = L // 2
         eps = torch.finfo(floor.dtype).eps
@@ -261,7 +270,14 @@ class DelayDopplerCore(nn.Module):
                 q = q - (b_view @ (b_view.mH @ q.unsqueeze(-1))).squeeze(-1)
                 q = q - (b_view @ (b_view.mH @ q.unsqueeze(-1))).squeeze(-1)
             norm = (q.real.square() + q.imag.square()).sum(-1).sqrt()
-            active = (pk > torch.maximum(self.stop * floor, 1e-7 * initial_peak)) & (norm > norm_thresh) & torch.isfinite(pk)
+            score = pk
+            if getattr(self, "projection_pursuit", False):
+                unit = q / norm.clamp_min(eps)[..., None]
+                projection = unit.conj().unsqueeze(-2) @ res
+                score = projection.abs().square().mean(dim=(-2, -1)) / (2 * M)
+                if weight is not None:
+                    score = torch.lerp(pk, score, weight)
+            active = (score > torch.maximum(self.stop * floor, 1e-7 * initial_peak)) & (norm > norm_thresh) & torch.isfinite(score)
             q = q / norm.clamp_min(eps)[..., None] * active[..., None]
             if step < self.paths - 1:
                 proj = q.conj().unsqueeze(-2) @ res
@@ -276,14 +292,14 @@ class DelayDopplerCore(nn.Module):
         mask = torch.stack(alive, -1)
         return tau, nu, mask
 
-    def _run_pursuit(self, y, floor):
+    def _run_pursuit(self, y, floor, weight=None):
         # Opt-in, GPU only; never capture eigendecomposition, ridge solve or fallback.
         if not getattr(self, "graph_pursuit", False) or not y.is_cuda:
-            return self._pursuit(y, floor)
+            return self._pursuit(y, floor, weight)
         if torch.is_grad_enabled():
             raise RuntimeError("Pursuit graph requires disabled gradients")
         # One graph per fixed estimator/input shape. Reinstantiate for new shape/device.
-        key = (y.shape, y.stride(), y.dtype, y.device, floor.shape, floor.stride(), floor.dtype)
+        key = (y.shape, y.stride(), y.dtype, y.device, floor.shape, floor.stride(), floor.dtype, weight is not None)
         if getattr(self, "_graph_key", None) is not None and self._graph_key != key:
             raise RuntimeError("Pursuit graph shape changed; instantiate a fresh estimator")
         if getattr(self, "_pursuit_graph", None) is None:
@@ -291,21 +307,24 @@ class DelayDopplerCore(nn.Module):
             # This path must be excluded from steady-state timing.
             self._graph_y = y.clone()
             self._graph_floor = floor.clone()
+            self._graph_weight = None if weight is None else weight.clone()
             current = torch.cuda.current_stream(y.device)
             side = torch.cuda.Stream(device=y.device)
             side.wait_stream(current)
             with torch.cuda.stream(side):
                 for _ in range(3):
-                    self._pursuit(self._graph_y, self._graph_floor)
+                    self._pursuit(self._graph_y, self._graph_floor, self._graph_weight)
             current.wait_stream(side)
             torch.cuda.synchronize(y.device)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=side):
-                self._graph_outputs = self._pursuit(self._graph_y, self._graph_floor)
+                self._graph_outputs = self._pursuit(self._graph_y, self._graph_floor, self._graph_weight)
             self._pursuit_graph = graph
             self._graph_key = key
         self._graph_y.copy_(y)
         self._graph_floor.copy_(floor)
+        if weight is not None:
+            self._graph_weight.copy_(weight)
         self._pursuit_graph.replay()
         # Protect output lifetime against the next graph replay.
         return tuple(x.clone() for x in self._graph_outputs)
@@ -319,18 +338,71 @@ class DelayDopplerCore(nn.Module):
         floor = nv.mean(-1) / (2 * M)
         eps = torch.finfo(v.dtype).eps
         tiny = torch.finfo(v.dtype).tiny
-        tau, nu, mask = self._run_pursuit(y, floor)
+        # Per batch, receiver and stream; no true channel or Eb/N0 required.
+        ridge_eye = self.ridge_eye
+        if self.snr_adaptive or self.v5_adaptive_stop or self.v5_adaptive_ridge:
+            noise = nv.mean(-1)
+            signal = (z.abs().square().mean(dim=(-3, -2, -1)) - noise).clamp_min(tiny)
+            snr_db = 10.0 * (signal.log10() - noise.clamp_min(tiny).log10())
+            alpha = torch.sigmoid((snr_db - self.snr_transition_db) / self.snr_temperature_db)
+            # Scale the existing pursuit floor so CUDA graph inputs remain dynamic.
+            if self.v5_adaptive_stop:
+                pursuit_floor = floor * ((2.1875 + 1.8125 * alpha) / 4.0)
+            elif self.snr_adaptive:
+                pursuit_floor = floor * (0.875 + 0.125 * alpha)
+            else:
+                pursuit_floor = floor
+            residual_scale = (self.residual * (5.0 / 6.0 + alpha / 6.0))[..., None, None] if self.snr_adaptive else self.residual
+            if self.v5_adaptive_ridge:
+                alpha_ridge = torch.sigmoid((snr_db - self.ridge_transition_db) / self.ridge_temperature_db)
+                ridge_ratio = 1.0 - 0.95 * alpha_ridge
+                ridge_eye = self.ridge_eye * ridge_ratio[..., None, None]
+        else:
+            pursuit_floor = floor
+            residual_scale = self.residual
+        if self.collect_diagnostics and (self.snr_adaptive or self.v5_adaptive_stop or self.v5_adaptive_ridge):
+            with torch.no_grad():
+                stop_ratio = pursuit_floor / floor.clamp_min(tiny)
+                ridge_value = self.ridge * ridge_ratio if self.v5_adaptive_ridge else torch.full_like(snr_db, self.ridge)
+                self.diagnostics.append(torch.stack((snr_db, self.stop * stop_ratio, ridge_value), dim=-1).detach().cpu())
+        v8_alpha = None
+        if getattr(self, "complementary_adaptation", False):
+            noise = nv.mean(-1)
+            signal = (z.abs().square().mean(dim=(-3, -2, -1)) - noise).clamp_min(tiny)
+            pilot_snr = 10.0 * (signal.log10() - noise.clamp_min(tiny).log10())
+            v8_alpha = torch.sigmoid((pilot_snr - self.v8_transition_db) / self.v8_temperature_db)
+        # V25: noise-adaptive support threshold relaxation.
+        relax = getattr(self, "nassr_relax", 0.)
+        beta = getattr(self, "nassr_beta", 0.)
+        if relax > 0 or beta > 0:
+            noise = nv.mean(-1)
+            signal = (y.abs().square().mean((-2, -1)) - noise).clamp_min(tiny)
+            rho = 10. * (signal.log10() - noise.clamp_min(tiny).log10())
+            support_weight = ((20. - rho) / 10.).clamp(0., 1.)
+            support_weight = torch.where(torch.isfinite(support_weight), support_weight, 0.)
+            pursuit_floor = pursuit_floor * (1. - relax * support_weight)
+        tau, nu, mask = self._run_pursuit(y, pursuit_floor, None if v8_alpha is None else 1 - v8_alpha)
 
         D = self._atoms(tau, nu, mask)
 
         def fit(d):
-            L, info = torch.linalg.cholesky_ex(d.mH @ d + self.ridge_eye, check_errors=False)
-            inv = torch.cholesky_solve(d.mH, L)
+            L, info = torch.linalg.cholesky_ex(d.mH @ d + ridge_eye, check_errors=False)
+            tmp = torch.linalg.solve_triangular(L, d.mH, upper=False)
+            inv = torch.linalg.solve_triangular(L.mH, tmp, upper=True)
             inv = torch.where((info == 0)[..., None, None] & torch.isfinite(inv), inv, 0.)
             c = inv @ y
             return inv, c, y - d @ c
 
         inv, coef, res = fit(D)
+        # V25: soft reliability penalty on uncertain admitted paths.
+        if beta > 0:
+            uncertainty = inv.abs().square().sum(-1) * nv.sum(-1, keepdim=True)
+            power = coef.abs().square().sum(-1)
+            reliability = (1. - uncertainty / power.clamp_min(tiny)).clamp(0., 1.)
+            penalty = beta * support_weight[..., None] * (1. - reliability).square()
+            penalty = torch.where(mask & torch.isfinite(penalty), penalty, 0.)
+            ridge_eye = ridge_eye + torch.diag_embed(penalty.to(D.dtype) * (2 * M))
+            inv, coef, res = fit(D)
         res_energy = res.abs().square().sum((-2, -1))
 
         nv_sum = nv.sum(-1, keepdim=True)
@@ -347,7 +419,13 @@ class DelayDopplerCore(nn.Module):
             ), -1)
             c_diag = inv.abs().square().sum(-1)
             path_noise = (c_diag * nv_sum).clamp_min(tiny)
-            path_snr = coef.abs().square().sum(-1) / path_noise
+            # V12: optional noise-debiased geometric reliability
+            if getattr(self, "jnar_debias", False):
+                path_snr = (
+                    coef.abs().square().sum(-1) - path_noise
+                ).clamp_min(0.0) / path_noise
+            else:
+                path_snr = coef.abs().square().sum(-1) / path_noise
             visc = (0.25 / (1.0 + path_snr)).tile(2)
             scale = H.diagonal(dim1=-2, dim2=-1).clamp_min(eps).sqrt()
             Hs = H / scale[..., None] / scale[..., None, :]
@@ -391,6 +469,211 @@ class DelayDopplerCore(nn.Module):
             coef = torch.where(accept[..., None, None], c, coef)
             res = torch.where(accept[..., None, None], r, res)
 
+        # V7-A: one support-fixed refit after geometric refinement.
+        # Estimate path power by subtracting the propagated noise power.
+        if getattr(self, "path_adaptive_ridge", False):
+            variance = inv.abs().square().sum(-1) * nv.sum(-1, keepdim=True)
+            power = coef.abs().square().sum(-1)
+            gamma = (power - variance).clamp_min(0) / variance.clamp_min(tiny)
+            penalty = self.ridge * (0.05 + 0.95 / (1 + gamma / self.path_snr_pivot))
+            penalty = torch.where(mask, penalty, torch.full_like(penalty, self.ridge))
+            # V18-CARR:
+            # Coherence-Aware Ridge Regularization.
+            carr_kappa = getattr(
+                self, "carr_kappa", 0.0
+            )
+
+            if carr_kappa > 0.0:
+
+                gram = D.mH @ D
+
+                atom_norm = (
+                    gram.diagonal(
+                        dim1=-2,
+                        dim2=-1
+                    ).real.clamp_min(tiny).sqrt()
+                )
+
+                coherence = (
+                    gram.abs()
+                    / atom_norm[..., :, None]
+                    / atom_norm[..., None, :]
+                ).clamp(0.0, 1.0)
+
+                active_pairs = (
+                    mask[..., :, None]
+                    & mask[..., None, :]
+                )
+
+                diagonal = torch.eye(
+                    self.paths,
+                    dtype=torch.bool,
+                    device=D.device
+                )
+
+                valid_pairs = (
+                    active_pairs & (~diagonal)
+                )
+
+                coherence = torch.where(
+                    valid_pairs,
+                    coherence,
+                    torch.zeros_like(coherence)
+                )
+
+                mu = coherence.amax(dim=-1)
+
+                mu = torch.where(
+                    torch.isfinite(mu),
+                    mu,
+                    torch.zeros_like(mu)
+                )
+
+                # V19-ACARR:
+                # Local pilot-SNR adaptive kappa.
+
+                kappa_low = getattr(
+                    self, "acarr_kappa_low", carr_kappa
+                )
+
+                kappa_high = getattr(
+                    self, "acarr_kappa_high", carr_kappa
+                )
+
+                # Constant references preserve the
+                # original V18 scalar arithmetic.
+                if kappa_low != kappa_high:
+
+                    local_noise = nv.mean(-1)
+
+                    local_signal = (
+                        y.abs().square().mean((-2, -1))
+                        - local_noise
+                    ).clamp_min(tiny)
+
+                    rho = 10.0 * (
+                        local_signal.log10()
+                        - local_noise.clamp_min(tiny).log10()
+                    )
+
+                    transition = getattr(
+                        self, "acarr_transition_db", 20.0
+                    )
+
+                    temperature = getattr(
+                        self, "acarr_temperature_db", 3.0
+                    )
+
+                    weight = torch.sigmoid(
+                        (transition - rho) / temperature
+                    )
+
+                    adaptive_kappa = (
+                        kappa_high
+                        + (kappa_low - kappa_high) * weight
+                    )
+
+                    adaptive_kappa = torch.where(
+                        torch.isfinite(adaptive_kappa),
+                        adaptive_kappa,
+                        torch.full_like(
+                            adaptive_kappa, kappa_high
+                        )
+                    ).clamp(kappa_high, kappa_low)
+
+                    carr_kappa = adaptive_kappa[..., None]
+
+                multiplier = (
+                    1.0
+                    + carr_kappa * mu.square()
+                )
+
+                penalty = torch.where(
+                    mask,
+                    penalty * multiplier,
+                    penalty
+                )
+
+            path_eye = torch.diag_embed(penalty.to(D.dtype) * (2 * M))
+            if v8_alpha is None:
+                ridge_eye = path_eye
+            else:
+                w = v8_alpha[..., None, None]
+                ridge_eye = ridge_eye * (1 - w) + path_eye * w
+            inv_new, coef_new, res_new = fit(D)
+            good = (inv_new.abs().sum((-2, -1)) > 0) & torch.isfinite(coef_new).all((-2, -1))
+            inv = torch.where(good[..., None, None], inv_new, inv)
+            coef = torch.where(good[..., None, None], coef_new, coef)
+            res = torch.where(good[..., None, None], res_new, res)
+
+        # V23: uncertainty-weighted support-fixed ridge refit
+        strength = getattr(self, "nacr_strength", 0.0)
+        high = getattr(self, "nacr_high", strength)
+        if strength > 0 or high > 0:
+            uncertainty = inv.abs().square().sum(-1) * nv.sum(-1, keepdim=True)
+            power = coef.abs().square().sum(-1)
+            fraction = (uncertainty / power.clamp_min(tiny)).clamp(0., 1.)
+            noise = nv.mean(-1)
+            signal = (y.abs().square().mean((-2, -1)) - noise).clamp_min(tiny)
+            rho = 10. * (signal.log10() - noise.clamp_min(tiny).log10())
+            weight = ((20. - rho) / 10.).clamp(0., 1.)
+            if high != strength:
+                u = ((rho - 10.) / 10.).clamp(0., 1.)
+                strength = (strength + (high - strength) * u)[..., None]
+            extra = strength * weight[..., None] * fraction
+            extra = torch.where(mask & torch.isfinite(extra), extra, 0.)
+            ridge_eye = ridge_eye + torch.diag_embed(extra.to(D.dtype) * (2 * M))
+            eta = getattr(self, "cacr_eta", 0.)
+            if eta > 0:
+                cov = inv @ inv.mH
+                scale = cov.diagonal(dim1=-2, dim2=-1).real.clamp_min(tiny).sqrt()
+                corr = cov / scale[..., :, None] / scale[..., None, :]
+                corr = torch.where(torch.isfinite(corr), corr, 0.)
+                q = extra.sqrt().to(D.dtype)
+                joint = q[..., :, None] * corr * q[..., None, :]
+                joint = (joint + joint.mH) * 0.5
+                # Convex blend of diagonal and joint PSD penalties.
+                ridge_eye = ridge_eye + eta * (joint - torch.diag_embed(extra.to(D.dtype))) * (2 * M)
+            inv_new, coef_new, res_new = fit(D)
+            good = (inv_new.abs().sum((-2, -1)) > 0) & torch.isfinite(coef_new).all((-2, -1)) & (extra.amax(-1) > 0)
+            inv = torch.where(good[..., None, None], inv_new, inv)
+            coef = torch.where(good[..., None, None], coef_new, coef)
+            res = torch.where(good[..., None, None], res_new, res)
+
+        # V11: Noise-Adaptive Path Coefficient Shrinkage
+        beta = getattr(self, "napcs_beta", 0.0)
+
+        if beta > 0:
+            path_noise = (
+                inv.abs().square().sum(-1)
+                * nv.sum(-1, keepdim=True)
+            )
+
+            path_power = coef.abs().square().sum(-1)
+
+            path_gain = (
+                1.0 - beta * (
+                    path_noise / path_power.clamp_min(tiny)
+                )
+            ).clamp(0.0, 1.0)
+
+            path_gain = torch.where(
+                torch.isfinite(path_gain),
+                path_gain,
+                torch.ones_like(path_gain)
+            )
+
+            path_gain = torch.where(
+                mask,
+                path_gain,
+                torch.ones_like(path_gain)
+            )
+
+            # Consistent inverse, coefficients and residual
+            inv = inv * path_gain[..., None]
+            coef = coef * path_gain[..., None]
+            res = y - D @ coef
+
         C = inv @ inv.mH
         coef_noise = C.diagonal(dim1=-2, dim2=-1).real[..., None] * nv[..., None, :]
         cs, ret = self._spatial(coef, coef_noise)
@@ -419,7 +702,34 @@ class DelayDopplerCore(nn.Module):
             nf_for_gain = nf.mean(dim=-2, keepdim=True)
         else:
             nf_for_gain = nf
-        gain = (1 - self.residual * nf_for_gain / power.clamp_min(tiny)).clamp(0, 1)
+        gain = (1 - residual_scale * nf_for_gain / power.clamp_min(tiny)).clamp(0, 1)
+        # V15: Noise-Calibrated Residual Recovery
+        eta = getattr(self, "ncrr_eta", 0.0)
+
+        if eta > 0:
+
+            residual_signal = (
+                power - nf_for_gain
+            ).clamp_min(0.0)
+
+            recovery_gain = (
+                residual_signal
+                / (
+                    residual_signal + nf_for_gain
+                ).clamp_min(tiny)
+            ).clamp(0.0, 1.0)
+
+            recovery_gain = torch.where(
+                torch.isfinite(recovery_gain),
+                recovery_gain,
+                gain
+            )
+
+            gain = (
+                (1.0 - eta) * gain
+                + eta * recovery_gain
+            ).clamp(0.0, 1.0)
+
         gain = torch.where(nf == 0, 1., gain)
         Fb = self.Fb[None, None, :, None, :, :]
         residual = Fb @ (tap * gain[..., None])
@@ -464,7 +774,10 @@ class DelayDopplerCore(nn.Module):
         rv = (w0.square() * direct[..., 0, None] + w1.square() * direct[..., 1, None]) * ret_res_var[..., None]
         crossfull = w0[..., None, None] * V[..., 0:1, :, :].transpose(-1, -2) + w1[..., None, None] * V[..., 1:2, :, :].transpose(-1, -2)
         varnorm = (ac + rv[..., None] + 2 * ret_sqrt * ret_res_var.sqrt()[..., None, None] * (eff * crossfull).sum(-1).real).clamp_min(0)
-        var = varnorm[..., None] * nv[..., None, None, :]
+        pilot_res_excess = (
+            res.abs().square().mean(dim=(-2, -1)) - nv.mean(dim=-1)
+        ).clamp_min(0.0)
+        var = varnorm[..., None] * nv[..., None, None, :] + pilot_res_excess[..., None, None, None]
         return h.transpose(-1, -2), var.transpose(-1, -2).clamp_min(0)
 
 
@@ -604,11 +917,11 @@ class _SDDEFullGrid(BaseChannelEstimator, _PilotGroupMixin):
     """Joint fractional delay-Doppler pursuit with planar spatial shrinkage."""
     def __init__(self, resource_grid: ResourceGrid, *, paths: int = 20, oversample: int = 8, margin: int = 12,
                  stop_scale: float = 3., residual_scale: float = 3., ridge: float = 1e-6,
-                 refine_steps: int = 3, doppler_limit: float = .005, spatial_scale: float = .125,
+                 refine_steps: int = 3, doppler_limit: float = .006, spatial_scale: float = .125,
                  residual_time_shrink: float = 1.5, pool_residual_power: bool = True,
                  adaptive_stop: bool = True, riemannian_residual: bool = True, karcher_steps: int = 3,
                  snr_pivot: float = 15.0, var_floor: float = 0.35, num_rows: int = 4, num_cols: int = 4,
-                 gate_limit: float = 2.5, err_var_scale: Optional[float] = None, huber_alpha: float = 0.75,
+                 gate_limit: float = 2.0, err_var_scale: Optional[float] = None, huber_alpha: float = 0.75,
                  precision: Optional[Precision] = None, device: Optional[str] = None) -> None:
         super().__init__(resource_grid, precision=precision, device=device)
         if not math.isfinite(gate_limit) or gate_limit < 1:
@@ -779,7 +1092,8 @@ class SDDEChannelEstimator(_SDDEFullGrid):
 
     The returned error variance is the noise variance propagated through the
     linear fit for the estimated delays and Doppler shifts. It does not
-    include the error of the path model.
+    fully characterize path-model error; a nonnegative pilot residual excess
+    is added as a mismatch proxy.
 
     :param resource_grid: Resource grid defining the OFDM dimensions and pilot
         pattern.
@@ -834,6 +1148,10 @@ class SDDEChannelEstimator(_SDDEFullGrid):
         multiplied by the factor by which the shrinkage of step 3 reduces it.
         If a positive number, this factor is not applied and the complete
         error variance is multiplied by this number.
+    :param v5_adaptive_stop: Enable experimental stop schedule, relative to
+        stop_scale (use 4.0 for the proposed endpoints).
+    :param v5_adaptive_ridge: Enable experimental ridge schedule from ridge
+        to 0.05 * ridge (use 0.002 for the proposed endpoints).
     :param huber_alpha: Relaxation factor, larger than 0 and at most 1, of the
         iterative reweighting in the fallback estimator.
     :param precision: Precision used for internal calculations and outputs. If
@@ -854,12 +1172,16 @@ class SDDEChannelEstimator(_SDDEFullGrid):
         for all transmitters and streams.
     """
     def __init__(self, resource_grid: ResourceGrid, *, paths: int = 20, oversample: int = 8, margin: int = 12,
-                 stop_scale: float = 3., residual_scale: float = 3., ridge: float = 1e-6, refine_steps: int = 3,
-                 doppler_limit: float = .102, spatial_scale: float = .125, residual_time_shrink: float = 1.5,
+                 stop_scale: float = 4.0, residual_scale: float = 3.6, ridge: float = 2e-3, refine_steps: int = 2,
+                 doppler_limit: float = .006, spatial_scale: float = .30, residual_time_shrink: float = 3.0,
                  pool_residual_power: bool = True, adaptive_stop: bool = True,
                  riemannian_residual: bool = True, karcher_steps: int = 3, snr_pivot: float = 15.0,
-                 var_floor: float = .35, num_rows: int = 4, num_cols: int = 4, gate_limit: float = 2.5,
-                 err_var_scale: Optional[float] = None, huber_alpha: float = .75, precision: Optional[Precision] = None, device: Optional[str] = None) -> None:
+                 var_floor: float = .35, num_rows: int = 4, num_cols: int = 4, gate_limit: float = 2.0,
+                 err_var_scale: Optional[float] = None, huber_alpha: float = .75, precision: Optional[Precision] = None, device: Optional[str] = None,
+                 snr_adaptive: bool = True, snr_transition_db: float = 3.0, snr_temperature_db: float = 2.0,
+                 v5_adaptive_stop: bool = True, v5_adaptive_ridge: bool = True,
+                 ridge_transition_db: float = 24.0, ridge_temperature_db: float = 2.0,
+                 collect_diagnostics: bool = False) -> None:
         super().__init__(
             resource_grid, paths=paths, oversample=oversample, margin=margin,
             stop_scale=stop_scale, residual_scale=residual_scale, ridge=ridge,
@@ -872,5 +1194,470 @@ class SDDEChannelEstimator(_SDDEFullGrid):
             huber_alpha=huber_alpha, precision=precision,
             device=device,
         )
+        if not math.isfinite(snr_transition_db) or not math.isfinite(snr_temperature_db) or snr_temperature_db <= 0:
+            raise ValueError('invalid SNR adaptation settings')
+        if not math.isfinite(ridge_transition_db) or not math.isfinite(ridge_temperature_db) or ridge_temperature_db <= 0:
+            raise ValueError('invalid ridge adaptation settings')
+        self._core.ridge_transition_db = float(ridge_transition_db)
+        self._core.ridge_temperature_db = float(ridge_temperature_db)
+        self._core.collect_diagnostics = bool(collect_diagnostics)
+        self._core.v5_adaptive_stop = bool(v5_adaptive_stop)
+        self._core.v5_adaptive_ridge = bool(v5_adaptive_ridge)
+        self._core.snr_adaptive = bool(snr_adaptive)
+        self._core.snr_transition_db = float(snr_transition_db)
+        self._core.snr_temperature_db = float(snr_temperature_db)
         self._core.graph_pursuit = str(self.device).startswith("cuda")
         self._core.conditional_half_step = True
+
+
+class SASDDEV6CChannelEstimator(SDDEChannelEstimator):
+    """V6-C estimator with the benchmarked adaptive stop and ridge defaults."""
+    pass
+
+# Compatibility with the V6 benchmark runner.
+SASDDEV6ChannelEstimator = SASDDEV6CChannelEstimator
+
+
+class SASDDEV7ChannelEstimator(SASDDEV6CChannelEstimator):
+    """Experimental path-specific final ridge refit; disabled for V6-C control."""
+    def __init__(self, resource_grid, *, path_adaptive_ridge=False, path_snr_pivot=10.0, **kwargs):
+        if not math.isfinite(path_snr_pivot) or path_snr_pivot <= 0:
+            raise ValueError("path_snr_pivot must be finite and positive")
+        super().__init__(resource_grid, **kwargs)
+        self._core.path_adaptive_ridge = bool(path_adaptive_ridge)
+        self._core.path_snr_pivot = float(path_snr_pivot)
+
+
+class SASDDEV7BChannelEstimator(SASDDEV7ChannelEstimator):
+    """Projection-normalized acceptance, independently switchable from V7-A."""
+    def __init__(self, resource_grid, *, projection_pursuit=False, **kwargs):
+        super().__init__(resource_grid, **kwargs)
+        self._core.projection_pursuit = bool(projection_pursuit)
+
+
+class SASDDEV8ChannelEstimator(SASDDEV7BChannelEstimator):
+    """Complementary pilot-SNR adaptation; disabled by default for controls."""
+    def __init__(self, resource_grid, *, complementary_adaptation=False,
+                 v8_transition_db=7.3, v8_temperature_db=2.0, **kwargs):
+        if not math.isfinite(v8_transition_db) or not math.isfinite(v8_temperature_db) or v8_temperature_db <= 0:
+            raise ValueError("invalid V8 transition settings")
+        if complementary_adaptation:
+            kwargs["projection_pursuit"] = True
+            kwargs["path_adaptive_ridge"] = True
+        super().__init__(resource_grid, **kwargs)
+        self._core.complementary_adaptation = bool(complementary_adaptation)
+        self._core.v8_transition_db = float(v8_transition_db)
+        self._core.v8_temperature_db = float(v8_temperature_db)
+
+
+class SASDDEV8CChannelEstimator(SASDDEV8ChannelEstimator):
+    """Standalone V8-C with the full-benchmark configuration as defaults."""
+    def __init__(self, resource_grid, *, complementary_adaptation=True,
+                 v8_transition_db=10.0, v8_temperature_db=2.0, **kwargs):
+        super().__init__(resource_grid, complementary_adaptation=complementary_adaptation,
+                         v8_transition_db=v8_transition_db,
+                         v8_temperature_db=v8_temperature_db, **kwargs)
+
+
+class SASDDEV11ChannelEstimator(SASDDEV8CChannelEstimator):
+    """SANAD V11: Noise-Adaptive Path Coefficient Shrinkage."""
+
+    def __init__(
+        self,
+        resource_grid,
+        *,
+        napcs_beta=0.5,
+        **kwargs
+    ):
+        if (
+            not math.isfinite(napcs_beta)
+            or not 0.0 <= napcs_beta <= 1.0
+        ):
+            raise ValueError("Invalid NAPCS beta")
+
+        super().__init__(resource_grid, **kwargs)
+
+        self._core.napcs_beta = float(napcs_beta)
+
+
+class SASDDEV12ChannelEstimator(SASDDEV11ChannelEstimator):
+    """SANAD V12: Joint Noise-Adaptive Refinement
+    and Coefficient Shrinkage (JNAR-CS).
+    """
+
+    def __init__(
+        self,
+        resource_grid,
+        *,
+        jnar_debias=True,
+        napcs_beta=0.25,
+        **kwargs
+    ):
+        super().__init__(
+            resource_grid,
+            napcs_beta=napcs_beta,
+            **kwargs
+        )
+
+        self._core.jnar_debias = bool(jnar_debias)
+
+
+class SASDDEV12AChannelEstimator(SASDDEV12ChannelEstimator):
+    """SANAD V12-A standalone estimator.
+
+    Joint Noise-Adaptive Refinement and
+    Coefficient Shrinkage (JNAR-CS).
+
+    Selected configuration:
+        jnar_debias = True
+        napcs_beta = 0.125
+        refine_steps = 3
+    """
+
+    def __init__(self, resource_grid, **kwargs):
+
+        kwargs.setdefault("jnar_debias", True)
+        kwargs.setdefault("napcs_beta", 0.125)
+        kwargs.setdefault("refine_steps", 3)
+
+        super().__init__(resource_grid, **kwargs)
+
+
+class SASDDEV15NCRRChannelEstimator(
+    SASDDEV12AChannelEstimator
+):
+    """SANAD V15: Noise-Calibrated Residual Recovery."""
+
+    def __init__(
+        self,
+        resource_grid,
+        *,
+        ncrr_eta=0.0,
+        **kwargs
+    ):
+
+        if (
+            not math.isfinite(ncrr_eta)
+            or not 0.0 <= ncrr_eta <= 1.0
+        ):
+            raise ValueError("Invalid NCRR eta")
+
+        super().__init__(resource_grid, **kwargs)
+
+        self._core.ncrr_eta = float(ncrr_eta)
+
+
+
+class SASDDEV15BChannelEstimator(
+    SASDDEV15NCRRChannelEstimator
+):
+    """Frozen SANAD V15-B: NCRR eta = 0.25."""
+
+    def __init__(self, resource_grid, **kwargs):
+
+        if "ncrr_eta" in kwargs:
+            raise ValueError(
+                "V15-B recovery weight is frozen"
+            )
+
+        super().__init__(
+            resource_grid,
+            ncrr_eta=0.25,
+            **kwargs
+        )
+
+
+
+class SASDDEV18CARRChannelEstimator(
+    SASDDEV15BChannelEstimator
+):
+    """SANAD V18: Coherence-Aware Ridge."""
+
+    def __init__(
+        self,
+        resource_grid,
+        *,
+        carr_kappa=0.0,
+        **kwargs
+    ):
+
+        if (
+            not math.isfinite(carr_kappa)
+            or carr_kappa < 0.0
+        ):
+            raise ValueError("Invalid CARR kappa")
+
+        super().__init__(
+            resource_grid,
+            **kwargs
+        )
+
+        self._core.carr_kappa = float(
+            carr_kappa
+        )
+
+
+
+class SASDDEV19ACARRChannelEstimator(
+    SASDDEV18CARRChannelEstimator
+):
+    """SANAD V19: Adaptive CARR."""
+
+    def __init__(
+        self,
+        resource_grid,
+        *,
+        acarr_kappa_low=0.0,
+        acarr_kappa_high=0.0,
+        acarr_transition_db=20.0,
+        acarr_temperature_db=3.0,
+        **kwargs
+    ):
+
+        values = (
+            acarr_kappa_low,
+            acarr_kappa_high,
+            acarr_transition_db,
+            acarr_temperature_db
+        )
+
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("Non-finite ACARR parameter")
+
+        if not (
+            0.0 <= acarr_kappa_high
+            <= acarr_kappa_low
+        ):
+            raise ValueError("Invalid ACARR strengths")
+
+        if acarr_temperature_db <= 0:
+            raise ValueError("Invalid temperature")
+
+        super().__init__(
+            resource_grid,
+            carr_kappa=acarr_kappa_low,
+            **kwargs
+        )
+
+        self._core.acarr_kappa_low = float(
+            acarr_kappa_low
+        )
+
+        self._core.acarr_kappa_high = float(
+            acarr_kappa_high
+        )
+
+        self._core.acarr_transition_db = float(
+            acarr_transition_db
+        )
+
+        self._core.acarr_temperature_db = float(
+            acarr_temperature_db
+        )
+
+
+
+class SASDDEV19DChannelEstimator(
+    SASDDEV19ACARRChannelEstimator
+):
+    """Frozen SANAD V19-D estimator."""
+
+    def __init__(self, resource_grid, **kwargs):
+
+        frozen_parameters = {
+            "acarr_kappa_low",
+            "acarr_kappa_high",
+            "acarr_transition_db",
+            "acarr_temperature_db",
+            "carr_kappa",
+            "ncrr_eta"
+        }
+
+        if frozen_parameters.intersection(kwargs):
+            raise ValueError(
+                "V19-D innovation parameters are frozen"
+            )
+
+        super().__init__(
+            resource_grid,
+            acarr_kappa_low=4.0,
+            acarr_kappa_high=0.5,
+            acarr_transition_db=20.0,
+            acarr_temperature_db=3.0,
+            **kwargs
+        )
+
+
+
+class SASDDEV24CACRChannelEstimator(SASDDEV19DChannelEstimator):
+    def __init__(self, resource_grid, *, nacr_strength=0., nacr_high=0., cacr_eta=0., **kwargs):
+        if not all(math.isfinite(v) and v >= 0 for v in (nacr_strength, nacr_high)):
+            raise ValueError("Invalid NACR strength")
+        if not 0 <= cacr_eta <= 1: raise ValueError("Invalid covariance blend")
+        super().__init__(resource_grid, **kwargs)
+        self._core.nacr_strength = nacr_strength
+        self._core.nacr_high = nacr_high
+        self._core.cacr_eta = cacr_eta
+
+
+class SASDDEV251DNASSRChannelEstimator(SASDDEV24CACRChannelEstimator):
+    def __init__(self, resource_grid, *, nassr_relax=0., nassr_beta=0., **kwargs):
+        if not 0 <= nassr_relax < 1: raise ValueError("Invalid support relaxation")
+        if not 0 <= nassr_beta < 1: raise ValueError("Invalid reliability penalty")
+        super().__init__(resource_grid, **kwargs)
+        self._core.nassr_beta = nassr_beta
+        self._core.nassr_relax = nassr_relax
+
+
+# ==========================================================
+# SSDE v0.1 — Frozen Public Estimator
+# Author: Majdi Ahmad Shokri
+# Development reference: V25.2-E
+# ==========================================================
+
+class SSDEChannelEstimator(
+    SASDDEV251DNASSRChannelEstimator
+):
+    """Training-free delay-Doppler channel estimator.
+
+    SSDE version 0.1 uses frozen noise-adaptive covariance,
+    support relaxation and path reliability regularization.
+
+    The estimator implements the Sionna channel estimation
+    interface and does not require offline training.
+    """
+
+    def __init__(self, resource_grid, **kwargs):
+
+        frozen = {
+            "nacr_strength": 0.10,
+            "nacr_high": 0.20,
+            "cacr_eta": 0.125,
+            "nassr_relax": 0.10,
+            "nassr_beta": 0.75,
+        }
+
+        conflicts = set(frozen).intersection(kwargs)
+
+        if conflicts:
+            raise ValueError(
+                "SSDE v0.1 parameters are frozen: "
+                + ", ".join(sorted(conflicts))
+            )
+
+        super().__init__(
+            resource_grid,
+            **frozen,
+            **kwargs
+        )
+
+
+__version__ = "0.1"
+__all__ = ["SSDEChannelEstimator"]
+
+
+# ==========================================================
+# Sionna Bench integration adapter (not part of frozen source).
+# The first 73,397 bytes above are the exact archived V0.1
+# implementation (see README.md for its SHA-256).
+# ==========================================================
+from inspect import signature as _signature
+
+
+class SDDEChannelEstimator(SSDEChannelEstimator):
+    """Upgrade of the existing SDDE estimator to the frozen SANAD SDDE V0.1.
+
+    The original estimator owns all inference and algorithmic settings.
+    The keyword arguments expose the effective publication values for the
+    shared result store and allow those recorded values to be replayed.
+    Different algorithmic values are rejected; there is no tuning path.
+    Only the standard Sionna precision and device are forwarded.
+
+    :param resource_grid: Sionna resource grid with two common orthogonal
+        equal-energy uniform-comb pilot epochs and a configured 4x4 BS array.
+    :param precision: Sionna numerical precision; defaults to global settings.
+    :param device: Sionna device; defaults to global settings.
+
+    :input y: [batch, rx, rx_ant, ofdm_symbol, fft_bin], complex tensor.
+    :input no: AWGN variance broadcastable to the Sionna pilot estimator.
+    :output h_hat: [batch, rx, rx_ant, tx, stream, ofdm_symbol, effective_bin],
+        complex tensor.
+    :output err_var: Same shape as h_hat, real nonnegative variance proxy.
+    """
+
+    def __init__(
+        self,
+        resource_grid: ResourceGrid,
+        *,
+        paths: int = 20,
+        oversample: int = 8,
+        margin: int = 12,
+        stop_scale: float = 4.0,
+        residual_scale: float = 3.6,
+        ridge: float = 0.002,
+        refine_steps: int = 3,
+        doppler_limit: float = 0.006,
+        spatial_scale: float = 0.3,
+        residual_time_shrink: float = 3.0,
+        pool_residual_power: bool = True,
+        adaptive_stop: bool = True,
+        riemannian_residual: bool = True,
+        karcher_steps: int = 3,
+        snr_pivot: float = 15.0,
+        var_floor: float = 0.35,
+        num_rows: int = 4,
+        num_cols: int = 4,
+        gate_limit: float = 2.0,
+        err_var_scale: Optional[float] = None,
+        huber_alpha: float = 0.75,
+        snr_adaptive: bool = True,
+        snr_transition_db: float = 3.0,
+        snr_temperature_db: float = 2.0,
+        v5_adaptive_stop: bool = True,
+        v5_adaptive_ridge: bool = True,
+        ridge_transition_db: float = 24.0,
+        ridge_temperature_db: float = 2.0,
+        collect_diagnostics: bool = False,
+        path_adaptive_ridge: bool = True,
+        path_snr_pivot: float = 10.0,
+        projection_pursuit: bool = True,
+        complementary_adaptation: bool = True,
+        v8_transition_db: float = 10.0,
+        v8_temperature_db: float = 2.0,
+        napcs_beta: float = 0.125,
+        jnar_debias: bool = True,
+        ncrr_eta: float = 0.25,
+        carr_kappa: float = 4.0,
+        acarr_kappa_low: float = 4.0,
+        acarr_kappa_high: float = 0.5,
+        acarr_transition_db: float = 20.0,
+        acarr_temperature_db: float = 3.0,
+        nacr_strength: float = 0.1,
+        nacr_high: float = 0.2,
+        cacr_eta: float = 0.125,
+        nassr_relax: float = 0.1,
+        nassr_beta: float = 0.75,
+        precision: Optional[Precision] = None,
+        device: Optional[str] = None,
+    ) -> None:
+        # Reconstructible metadata is not a second configuration path.
+        # The preserved original constructor selects all numerical values.
+        supplied = locals()
+        changed = [
+            name for name, expected in _SDDE_V01_FIXED_ARGUMENTS.items()
+            if supplied[name] != expected
+        ]
+        if changed:
+            raise ValueError(
+                "SANAD SDDE V0.1 settings are frozen: " + ", ".join(changed)
+            )
+        super().__init__(resource_grid, precision=precision, device=device)
+
+
+_SDDE_V01_FIXED_ARGUMENTS = {
+    name: parameter.default
+    for name, parameter in _signature(SDDEChannelEstimator).parameters.items()
+    if name not in ("resource_grid", "precision", "device")
+}
+
+__all__ = ["SDDEChannelEstimator"]
