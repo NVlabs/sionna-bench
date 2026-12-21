@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Majdi Ahmad Shokri
 # SPDX-License-Identifier: Apache-2.0
-"""Run the frozen SDDE-GC estimator using the shared Sionna benchmark."""
+"""Run the frozen SDDE V0.1 upgrade using the shared Sionna benchmark."""
 from __future__ import annotations
 
 import argparse
 from dataclasses import replace
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -21,20 +22,32 @@ from .estimator import SDDEChannelEstimator
 
 PAPER_SLUG = "shokri2026"
 
+# Complete frozen publication settings; precision/device belong to SystemConfig.
+_ARGUMENT_NAMES = (
+    'paths', 'oversample', 'margin', 'stop_scale',
+    'residual_scale', 'ridge', 'refine_steps', 'doppler_limit',
+    'spatial_scale', 'residual_time_shrink', 'pool_residual_power', 'adaptive_stop',
+    'riemannian_residual', 'karcher_steps', 'snr_pivot', 'var_floor',
+    'num_rows', 'num_cols', 'gate_limit', 'err_var_scale',
+    'huber_alpha', 'snr_adaptive', 'snr_transition_db', 'snr_temperature_db',
+    'v5_adaptive_stop', 'v5_adaptive_ridge', 'ridge_transition_db', 'ridge_temperature_db',
+    'collect_diagnostics', 'path_adaptive_ridge', 'path_snr_pivot', 'projection_pursuit',
+    'complementary_adaptation', 'v8_transition_db', 'v8_temperature_db', 'napcs_beta',
+    'jnar_debias', 'ncrr_eta', 'carr_kappa', 'acarr_kappa_low',
+    'acarr_kappa_high', 'acarr_transition_db', 'acarr_temperature_db', 'nacr_strength',
+    'nacr_high', 'cacr_eta', 'nassr_relax', 'nassr_beta',
+)
 
-def run_benchmark(cfg: SystemConfig = umi_3gpp_config, *, result_name: str = SDDEChannelEstimator.__name__, smoke: bool = False) -> dict[str, np.ndarray]:
+
+def run_benchmark(cfg: Optional[SystemConfig] = None, *, result_name: str = SDDEChannelEstimator.__name__, smoke: bool = False) -> dict[str, np.ndarray]:
     """Evaluate and record the exact fixed inference parameters."""
+    if cfg is None:
+        cfg = smoke_config if smoke else umi_3gpp_config
     if result_name != SDDEChannelEstimator.__name__:
         raise ValueError("Result name must match the contributed estimator class.")
     effective = resolve_constructor_arguments(
         SDDEChannelEstimator,
-        (
-            "paths", "oversample", "margin", "stop_scale", "residual_scale",
-            "ridge", "refine_steps", "doppler_limit", "spatial_scale",
-            "residual_time_shrink", "pool_residual_power", "adaptive_stop",
-            "riemannian_residual", "karcher_steps", "snr_pivot", "var_floor",
-            "num_rows", "num_cols", "gate_limit", "err_var_scale", "huber_alpha",
-        ),
+        _ARGUMENT_NAMES,
         {},
     )
     output = Path(prepare_paper_result_dir(cfg, PAPER_SLUG, smoke=smoke))
