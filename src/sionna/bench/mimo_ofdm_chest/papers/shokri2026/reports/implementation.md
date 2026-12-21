@@ -36,7 +36,68 @@ An initial offline check was followed by an actual CPU integration run on the ca
 
 The actual shared CPU smoke runner completed with the upstream default smoke configuration (5 dB, one Monte Carlo batch of size two, setup seed 42, evaluation seed 2026). The smoke-only result directory contained finite nonnegative metrics, the stable NPZ filename, the expected fingerprint `8da5b8deddff41f070bd2687602ad001ec24fcbdd532d31fc0670e52622907c6`, all 48 recorded constructor values, and no assets. NPZ contents matched the returned metrics. No source-code or numerical setting was changed for the test. Smoke outputs are not canonical performance evidence and are not included here.
 
- The previous PR #6 documented actual synthetic CPU inference equality and author-side historical CPU/GPU smoke and canonical comparisons; see [its pinned implementation report](https://github.com/majdishokri/sionna-bench/blob/941404c0e49554122d10dee758ff540ae7823560/src/sionna/bench/mimo_ofdm_chest/papers/shokri2026sddev01/reports/implementation.md). Those tests precede this public-name migration. The historical canonical V0.1 archive and the accepted SDDE-GC result now have a documented same-fingerprint descriptive comparison in the PR description. They are separate runs, not a freshly paired experiment or a timing comparison.
+The previous PR #6 documented actual synthetic CPU inference equality and author-side historical CPU/GPU smoke and canonical comparisons; see [its pinned implementation report](https://github.com/majdishokri/sionna-bench/blob/941404c0e49554122d10dee758ff540ae7823560/src/sionna/bench/mimo_ofdm_chest/papers/shokri2026sddev01/reports/implementation.md). Those tests precede this public-name migration. The historical canonical V0.1 archive and the accepted SDDE-GC result now have a documented same-fingerprint descriptive comparison in the PR description. They are separate runs, not a freshly paired experiment or a timing comparison.
+
+## Focused reproducibility check
+
+The following CPU-only fixture reproduces the actual focused checks described above. It uses the frozen implementation and does not access canonical results, training data or persistent assets. It is supplied as Markdown rather than a new file under the upstream test tree to respect the contribution scope. Run it in the installed candidate environment.
+
+```python
+import hashlib, inspect, pathlib, json, sys
+import torch, numpy as np, scipy, sionna
+from sionna.phy.ofdm import ResourceGrid, BaseChannelEstimator
+from sionna.bench import SDDEChannelEstimator as root_export
+from sionna.bench.mimo_ofdm_chest.papers.shokri2026 import SDDEChannelEstimator
+from sionna.bench.mimo_ofdm_chest.papers.shokri2026.estimator import SSDEChannelEstimator, _SDDE_V01_FIXED_ARGUMENTS
+from sionna.bench.mimo_ofdm_chest.papers.shokri2026 import run_benchmark as runner
+from sionna.bench.mimo_ofdm_chest.configs import smoke_config
+from dataclasses import replace
+torch.set_num_threads(1)
+torch.manual_seed(20261220)
+src=pathlib.Path(inspect.getfile(SDDEChannelEstimator)).read_bytes()
+assert hashlib.sha256(src[:73397]).hexdigest()=='c1a389037c910f358bde39984770c88aa4b5eede3707651718573104aaf15d45'
+assert hashlib.sha256(src).hexdigest()=='d2737f8917a0e19110f042004f932e877e9525a97254f0fac26da1372a0056de'
+assert root_export is SDDEChannelEstimator and issubclass(root_export,BaseChannelEstimator)
+fixed=_SDDE_V01_FIXED_ARGUMENTS
+assert len(fixed)==48 and runner.resolve_constructor_arguments(SDDEChannelEstimator,runner._ARGUMENT_NAMES,{})==fixed
+print('VERSIONS',sys.version.split()[0],torch.__version__,sionna.__version__,np.__version__,scipy.__version__,flush=True)
+rg=ResourceGrid(num_ofdm_symbols=14,fft_size=128,subcarrier_spacing=15e3,num_tx=4,num_streams_per_tx=1,cyclic_prefix_length=8,pilot_pattern='kronecker',pilot_ofdm_symbol_indices=[2,11],precision='single',device='cpu')
+orig=SSDEChannelEstimator(rg,precision='single',device='cpu')
+adapter=SDDEChannelEstimator(rg,precision='single',device='cpu')
+replay=SDDEChannelEstimator(rg,precision='single',device='cpu',**fixed)
+for est in (adapter,replay):
+ a=list(orig.named_buffers()); b=list(est.named_buffers())
+ assert len(a)==len(b)
+ for (k,v),(j,w) in zip(a,b):
+  assert k==j
+  torch.testing.assert_close(v,w,rtol=0,atol=0)
+for name,value in fixed.items():
+ delta=(not value) if type(value) is bool else (1.0 if value is None else value+1)
+ try: SDDEChannelEstimator(rg,precision='single',device='cpu',**{name:delta})
+ except ValueError as e: assert name in str(e)
+ else: raise AssertionError(name)
+y=torch.randn((1,1,16,14,128),dtype=torch.complex64)
+no=torch.tensor(.1,dtype=torch.float32)
+with torch.no_grad():
+ ref=orig(y,no); got=adapter(y,no); rep=replay(y,no)
+ for a,b,c in zip(ref,got,rep):
+  assert a.shape==(1,1,16,4,1,14,128) and torch.isfinite(a).all()
+  torch.testing.assert_close(a,b,atol=0,rtol=0)
+  torch.testing.assert_close(a,c,atol=0,rtol=0)
+ assert (ref[1]>=0).all()
+ compiled=torch.compile(adapter,backend='eager',fullgraph=False)
+ comp=compiled(y,no)
+ for a,b in zip(got,comp):
+  torch.testing.assert_close(a,b,atol=1e-6,rtol=1e-5)
+ print('PASS exact archived/adapter/replayed numerical outputs; compile eager max abs deltas:',[(a-b).abs().max().item() for a,b in zip(got,comp)],flush=True)
+print('PASS source hashes, public export, 48 fixed parameter replay and rejection',flush=True)
+```
+
+The final audit also executed the existing upstream package API and result-store test modules (13 tests passed, pytest 9.0.3) against the same unchanged estimator and runner:
+
+```bash
+python -m pytest -q test/mimo_ofdm_chest/infrastructure/test_package_api.py test/mimo_ofdm_chest/infrastructure/test_result_store.py
+```
 
 ## Paired validation plan
 
